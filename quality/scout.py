@@ -80,6 +80,7 @@ Rules:
 - Report only what you can show in the code and explain with a concrete failure.
   Reporting nothing is a good answer. Do not report style, naming, or missing features.
 - "new": patterns not in bad-patterns.md, at most 3, the most harmful first.
+  Leave out everything under Rejected.
   title: the general pattern, not the one instance. harm: what goes wrong, and when.
   check: how a program could detect it (types, a syntax check, or a test).
 - "again": open patterns in bad-patterns.md that you see in a place not listed there.
@@ -180,6 +181,8 @@ class Scout:
     def _record(self, answer: dict) -> tuple[int, int, int]:
         """Write down the findings whose quoted code really exists."""
         text = self.buffer.read_text("utf-8")
+        if "\n## Rejected\n" not in text:
+            raise RuntimeError("bad-patterns.md has no '## Rejected' heading")
         added = repeated = rejected = 0
         for item in answer["new"]:
             seen = [line for s in item["seen"] if (line := self._sighting(s))]
@@ -194,7 +197,9 @@ class Scout:
                 f"- Harm: {_one_line(item['harm'])}",
                 f"- Possible check: {_one_line(item['check'])}",
             ]
-            text = text.replace("\n## Fixed\n", "\n" + "\n".join(entry) + "\n\n## Fixed\n", 1)
+            text = text.replace(
+                "\n## Rejected\n", "\n" + "\n".join(entry) + "\n\n## Rejected\n", 1
+            )
             added += 1
         for item in answer["again"]:
             line = self._sighting(item["seen"])

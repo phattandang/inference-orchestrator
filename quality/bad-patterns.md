@@ -3,7 +3,7 @@
 A buffer between noticing a problem and fixing it. A background agent
 (`scout.py`) adds entries under **Open** and never changes code. Every few days,
 read them together, look for the cause they share, and fix that once with
-`/fix-patterns` in Claude Code. Delete entries that are wrong or not worth it.
+`/fix-patterns` in Claude Code.
 
 ## Open
 
@@ -14,6 +14,10 @@ read them together, look for the cause they share, and fix that once with
 - Harm: A request that takes over 60 s raises TimeoutError, which ask() does not catch. That client stops without removing its `started` entry, so the benchmark never ends.
 - Possible check: Run clients in an asyncio.TaskGroup, which stops everything when one fails.
 - Note: The same pattern in the simulator is fixed, see below.
+
+## Rejected
+
+Not true, or not worth fixing. Listed so that the scout does not report them again.
 
 ## Fixed
 

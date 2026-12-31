@@ -5,7 +5,7 @@ import pytest
 import checks
 from scout import Scout
 
-BUFFER = "# Bad patterns\n\n## Open\n\n## Fixed\n\n| a | b |\n"
+BUFFER = "# Bad patterns\n\n## Open\n\n## Rejected\n\n## Fixed\n\n| a | b |\n"
 CODE = "x = 1\nwhile True:\n    pass\n"
 
 
@@ -71,7 +71,7 @@ def test_findings_are_appended_in_order(project):
     scout(project, {"new": [finding(), finding("x = 1", title="Magic")]}).run()
     text = buffer(project)
     assert text.index("## Open") < text.index("### 1. Endless loop") < text.index("### 2. Magic")
-    assert text.index("### 2. Magic") < text.index("## Fixed")
+    assert text.index("### 2. Magic") < text.index("## Rejected") < text.index("## Fixed")
     assert "`src/a.py:2` `while True:`" in text
     assert "- Harm: never ends\n" in text
 
@@ -120,6 +120,12 @@ def test_failed_scan_changes_nothing_and_is_tried_again_later(project):
     assert "less than an hour" in s.run()
     assert json.loads(s.state.read_text())["files"] == {}
     assert "scanned 1 files" in scout(project, {}).run(now=True)
+
+
+def test_buffer_without_a_rejected_list_is_reported(project):
+    (project / "quality" / "bad-patterns.md").write_text("## Open\n\n## Fixed\n")
+    with pytest.raises(RuntimeError, match="no '## Rejected' heading"):
+        scout(project, {"new": [finding()]}).run()
 
 
 def test_only_one_scan_at_a_time(project):

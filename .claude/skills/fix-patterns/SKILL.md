@@ -6,7 +6,7 @@ description: Review the bad patterns the background scout collected in quality/b
 # Fix bad patterns at the root
 
 1. Read `quality/bad-patterns.md`. Confirm each open entry against the current code, by reproducing the failure where you can. The scout is sometimes wrong; say which entries are false.
-2. Group the entries that share a cause. Prefer causes seen more than once. A harmless one-off can simply be deleted.
+2. Group the entries that share a cause. Prefer causes seen more than once. A false entry or a harmless one-off goes to **Rejected**, one line with the reason.
 3. For each cause, pick the first option that works:
    1. Change the design or API so the mistake cannot be written.
    2. Let types reject it.
