@@ -41,10 +41,16 @@ including a worker's cold-start delay and KV-cache size.
 | What happens | What the gateway does |
 |---|---|
 | Worker cannot be reached | Marks it down and tries another |
-| Worker fails before any output | Tries one other worker, then returns 502 |
+| Worker is full (503) | Tries the others; returns 503 if all are full |
+| Worker fails or answers with an error before any output | Tries one other worker, then returns the error |
+| Worker hangs with its connections open | Gives up on it after 5 failed health checks, then as above |
 | Worker fails during the answer | Cuts the connection, so the client knows it is incomplete |
 | Client disconnects | Stops the work on the worker |
 | No healthy worker for the model | Returns 503 with `Retry-After` |
+
+Every request has an ID, taken from the client's `X-Request-Id` header or created
+by the gateway. It is passed to the worker, returned to the client and included in
+the gateway's warnings, so one request can be followed through all the logs.
 
 Workers are checked every second. There is no authentication, rate limiting or
 queueing yet, so keep it on `127.0.0.1`.
@@ -119,6 +125,34 @@ spaced so that no request met two; a request that does gets a 502.
 **Throughput.** With 100 streams across 20 workers, the gateway relayed 8,603
 tokens per second, against 8,725 when calling the workers directly (median of 5
 rounds). The simulated workers' speed caps both numbers.
+
+## Known limits
+
+- The gateway is a single process, and what it knows about workers is in its own
+  memory. Several gateways would not share it.
+- Only `/v1/chat/completions` is relayed.
+- A worker that passes health checks but fails every request, or never answers,
+  stays in rotation. This matters more once routing prefers the least busy
+  worker, because a worker that fails fast always looks idle.
+- When vLLM hits an error while streaming, it can report it inside a normal (200)
+  answer. The gateway does not look for that yet and would count it as a success.
+
+## Bad patterns
+
+`quality/` keeps mistakes from coming back, following an idea from
+[Lauren Tan](https://sozai.app/transcript/lauren-tan-30-ai-agents-ship-prs/): an
+agent writes problems down instead of fixing them one by one, so that a person can
+see what they have in common.
+
+1. `scout.py` runs Claude Code with read-only access on changed files and adds
+   what it finds to `bad-patterns.md`.
+2. You review that list every few days. `/fix-patterns` in Claude Code groups the
+   entries, proposes one fix for each cause and waits for your approval.
+3. Each fix adds a check to `checks.py`, which runs with the tests.
+
+To scan by hand, run `uv run python quality/scout.py --now`. It needs Claude Code
+and uses your plan's allowance. To scan automatically after each Claude Code turn,
+add an async `Stop` hook that runs `scout.py` to `.claude/settings.local.json`.
 
 ## Tests
 
