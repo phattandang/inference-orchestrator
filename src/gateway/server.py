@@ -1,16 +1,16 @@
 """Accepts OpenAI-style requests and relays each one to a worker."""
 
 import argparse
-import asyncio
 import json
 import logging
+import uuid
 
 import aiohttp
 from aiohttp import web
 from prometheus_client import CollectorRegistry, Counter, generate_latest
 from prometheus_client.core import GaugeMetricFamily
 
-from gateway.registry import Registry, Worker
+from gateway.registry import Registry, Worker, describe
 from gateway.routing import Policy, RoundRobin
 
 log = logging.getLogger("gateway")
@@ -21,7 +21,7 @@ FORWARD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=1.0)
 # Must be shorter than vLLM's 5 s, or we may reuse a connection as it closes.
 KEEPALIVE_S = 3.0
 # A request that crashes workers must not be allowed to take them all down.
-MAX_DROPPED_ATTEMPTS = 2
+MAX_FAILED_ATTEMPTS = 2
 
 CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 WORKER_ERRORS = (aiohttp.ClientError, TimeoutError, ConnectionError)
@@ -59,12 +59,20 @@ class Gateway:
         # limit=0: the default allows only 100 connections at once.
         connector = aiohttp.TCPConnector(limit=0, keepalive_timeout=KEEPALIVE_S)
         async with aiohttp.ClientSession(connector=connector) as self.session:
-            watcher = asyncio.create_task(self.registry.watch(self.session))
+            self.registry.start(self.session)
             yield
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
+            await self.registry.stop()
 
     async def chat(self, http: web.Request) -> web.StreamResponse:
+        # Ties together the client's, the gateway's and the worker's logs.
+        request_id = http.headers.get("X-Request-Id", "")[:128] or uuid.uuid4().hex
+        response = await self._route(http, request_id)
+        if not response.prepared:
+            response.headers["X-Request-Id"] = request_id
+        return response
+
+    async def _route(self, http: web.Request, request_id: str) -> web.StreamResponse:
+        """Try workers until one of them answers."""
         raw = await http.read()
         try:
             body = json.loads(raw)
@@ -75,67 +83,107 @@ class Gateway:
         model = body["model"]
 
         tried: set[Worker] = set()
-        dropped = 0
-        while dropped < MAX_DROPPED_ATTEMPTS:
+        failures = 0
+        failure: web.Response | None = None  # the last error a worker answered with
+        while failures < MAX_FAILED_ATTEMPTS:
             workers = [w for w in self.registry.available(model) if w not in tried]
             if not workers:
+                if failure is not None:
+                    return failure
                 if tried or self.registry.might_serve(model):
                     return error(503, f"No worker is available for `{model}`.", retry_after=1)
                 return error(404, f"The model `{model}` does not exist.")
             worker = self.policy.choose(body, workers)
             tried.add(worker)
+            outcome, response = await self._attempt(http, worker, raw, request_id)
+            if response is not None and response.status < 500:
+                return response
+            failure = response or failure
+            # The request did no harm if the worker was away (unreachable) or
+            # full (503), so it may go on to any number of others.
+            failures += outcome not in ("unreachable", "503")
+        return failure or error(502, "Workers failed while handling this request.")
 
-            outcome = "cancelled"
-            upstream = None
-            worker.in_flight += 1
+    async def _attempt(
+        self, http: web.Request, worker: Worker, raw: bytes, request_id: str
+    ) -> tuple[str, web.StreamResponse | None]:
+        """Send the request to one worker. Returns the outcome and any response."""
+        outcome = "cancelled"
+        upstream = None
+        worker.in_flight += 1
+        try:
+            # Wait for the first piece of output before answering the client.
+            # Until then, another worker can still take over.
             try:
-                # Wait for the first piece of output before answering the
-                # client. Until then, another worker can still take over.
-                try:
-                    upstream = await self.session.post(
+                upstream = await worker.until_lost(
+                    self.session.post(
                         f"{worker.url}/v1/chat/completions",
                         data=raw,
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", "X-Request-Id": request_id},
                         timeout=FORWARD_TIMEOUT,
                     )
-                    chunk = await upstream.content.readany()
-                except CONNECT_ERRORS as e:
-                    outcome = "unreachable"
-                    self.registry.mark_down(worker, repr(e))
-                    continue
-                except WORKER_ERRORS as e:
-                    outcome = "dropped"
-                    dropped += 1
-                    log.warning("worker %s dropped a request: %r", worker.url, e)
-                    continue
-
-                response = web.StreamResponse(
-                    status=upstream.status, headers={"X-Worker": worker.url}
                 )
-                response.content_type = upstream.content_type
-                await response.prepare(http)
-                while chunk:
-                    await response.write(chunk)
-                    try:
-                        chunk = await upstream.content.readany()
-                    except WORKER_ERRORS as e:
-                        outcome = "interrupted"
-                        log.warning("worker %s failed mid-answer: %r", worker.url, e)
-                        # Cut the connection so the client can tell that the
-                        # answer is incomplete.
-                        http.transport.abort()
-                        return response
-                await response.write_eof()
+                chunk = await worker.until_lost(upstream.content.readany())
+                if upstream.status >= 500:
+                    chunk += await worker.until_lost(upstream.content.read())
+            except CONNECT_ERRORS as e:
+                outcome = "unreachable"
+                self.registry.mark_down(worker, describe(e))
+                return outcome, None
+            except WORKER_ERRORS as e:
+                outcome = "dropped"
+                log.warning("worker %s dropped %s: %s", worker.url, request_id, describe(e))
+                return outcome, None
+
+            headers = {"X-Worker": worker.url, "X-Request-Id": request_id}
+            if upstream.status >= 500:
                 outcome = str(upstream.status)
-                return response
-            finally:
-                worker.in_flight -= 1
-                self.requests.labels(worker.url, outcome).inc()
-                if upstream is not None:
-                    # Unless the answer is complete, this disconnects from the
-                    # worker, which then stops generating.
-                    upstream.close()
-        return error(502, "Workers failed while handling this request.")
+                log.warning("worker %s answered %s with %s", worker.url, request_id, outcome)
+                if upstream.status == 503:
+                    headers["Retry-After"] = "1"
+                response = web.Response(status=upstream.status, headers=headers, body=chunk)
+                response.content_type = upstream.content_type
+                return outcome, response
+
+            response = web.StreamResponse(status=upstream.status, headers=headers)
+            response.content_type = upstream.content_type
+            outcome = await self._relay(http, worker, upstream, response, chunk)
+            if outcome == "interrupted":
+                log.warning("worker %s failed during its answer to %s", worker.url, request_id)
+            return outcome, response
+        finally:
+            worker.in_flight -= 1
+            self.requests.labels(worker.url, outcome).inc()
+            if upstream is not None:
+                # Unless the answer is complete, this disconnects from the
+                # worker, which then stops generating.
+                upstream.close()
+
+    async def _relay(
+        self,
+        http: web.Request,
+        worker: Worker,
+        upstream: aiohttp.ClientResponse,
+        response: web.StreamResponse,
+        chunk: bytes,
+    ) -> str:
+        """Copy the answer to the client, starting with `chunk`. Returns the outcome."""
+        try:
+            await response.prepare(http)
+            while chunk:
+                await response.write(chunk)
+                try:
+                    chunk = await worker.until_lost(upstream.content.readany())
+                except WORKER_ERRORS:
+                    # Cut the connection so the client can tell that the answer
+                    # is incomplete.
+                    if http.transport is not None:
+                        http.transport.abort()
+                    return "interrupted"
+            await response.write_eof()
+        except ConnectionResetError:
+            return "cancelled"  # the client left, which is not an error
+        return str(upstream.status)
 
     async def list_models(self, _: web.Request) -> web.Response:
         names = sorted({m for w in self.registry.workers if w.healthy for m in w.models})

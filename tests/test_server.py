@@ -1,10 +1,13 @@
 import json
+import threading
 import time
 
 import httpx
 import pytest
 
-from helpers import body, metric, serve, wait_until
+from helpers import CUT_OFF, body, metric, serve, wait_until
+
+CHAT = "/v1/chat/completions"
 
 
 @pytest.fixture(scope="module")
@@ -14,7 +17,7 @@ def client():
 
 
 def stream(client: httpx.Client, payload: dict) -> list[dict]:
-    with client.stream("POST", "/v1/chat/completions", json=payload | {"stream": True}) as r:
+    with client.stream("POST", CHAT, json=payload | {"stream": True}) as r:
         assert r.status_code == 200
         lines = [x.removeprefix("data: ") for x in r.iter_lines() if x]
     assert lines[-1] == "[DONE]"
@@ -23,7 +26,7 @@ def stream(client: httpx.Client, payload: dict) -> list[dict]:
 
 def test_streamed_and_plain_answers_match(client):
     payload = body("tell me a story", max_tokens=20, ignore_eos=True)
-    plain = client.post("/v1/chat/completions", json=payload).json()
+    plain = client.post(CHAT, json=payload).json()
     chunks = stream(client, payload | {"stream_options": {"include_usage": True}})
     text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
     assert text == plain["choices"][0]["message"]["content"]
@@ -34,9 +37,9 @@ def test_streamed_and_plain_answers_match(client):
 
 def test_cached_tokens_are_reported(client):
     payload = body("a long shared prompt " * 100, max_tokens=1)
-    client.post("/v1/chat/completions", json=payload)
+    client.post(CHAT, json=payload)
     hits = metric(client, "vllm:prefix_cache_hits_total")
-    usage = client.post("/v1/chat/completions", json=payload).json()["usage"]
+    usage = client.post(CHAT, json=payload).json()["usage"]
     cached = usage["prompt_tokens_details"]["cached_tokens"]
     assert cached > 500
     assert metric(client, "vllm:prefix_cache_hits_total") == hits + cached
@@ -51,7 +54,7 @@ def test_cached_tokens_are_reported(client):
     ],
 )
 def test_bad_requests(client, payload, status):
-    r = client.post("/v1/chat/completions", json=payload)
+    r = client.post(CHAT, json=payload)
     assert r.status_code == status
     assert r.json()["error"]["code"] == status
 
@@ -61,13 +64,13 @@ def test_disconnecting_client_frees_the_gpu(streaming):
     with serve() as (client, worker):
         payload = body(max_tokens=10_000, ignore_eos=True, stream=streaming)
         if streaming:
-            with client.stream("POST", "/v1/chat/completions", json=payload) as r:
+            with client.stream("POST", CHAT, json=payload) as r:
                 lines = r.iter_lines()  # httpx hangs up if this is garbage collected
                 next(lines)
                 assert metric(client, "vllm:num_requests_running") == 1
         else:
             with pytest.raises(httpx.ReadTimeout):
-                client.post("/v1/chat/completions", json=payload, timeout=0.3)
+                client.post(CHAT, json=payload, timeout=0.3)
         wait_until(lambda: metric(client, "vllm:num_requests_running") == 0)
         assert worker.engine.pool.usage == 0
 
@@ -75,10 +78,10 @@ def test_disconnecting_client_frees_the_gpu(streaming):
 def test_full_queue_returns_503():
     with serve(max_num_queued_reqs=1) as (client, _):
         payload = body(max_tokens=10_000, ignore_eos=True, stream=True)
-        with client.stream("POST", "/v1/chat/completions", json=payload) as r:
+        with client.stream("POST", CHAT, json=payload) as r:
             lines = r.iter_lines()  # httpx hangs up if this is garbage collected
             next(lines)
-            assert client.post("/v1/chat/completions", json=body()).status_code == 503
+            assert client.post(CHAT, json=body()).status_code == 503
         assert metric(client, "vllm:admission_rejections_total") == 1
 
 
@@ -86,21 +89,30 @@ def test_real_time_matches_the_cost_formula():
     with serve() as (client, worker):
         payload = body(max_tokens=200, ignore_eos=True)
         start = time.perf_counter()
-        client.post("/v1/chat/completions", json=payload)
+        client.post(CHAT, json=payload)
         elapsed = time.perf_counter() - start
         c = worker.engine.config
         expected = 200 * (c.step_base_s + c.decode_s_per_seq)
         assert expected * 0.95 < elapsed < expected * 1.15
 
 
-def test_crashed_engine_reports_unhealthy():
+@pytest.mark.parametrize("streaming", [False, True])
+def test_engine_crash_fails_open_requests_and_refuses_new_ones(streaming):
+    def crash():
+        raise RuntimeError("simulated engine bug")
+
     with serve() as (client, worker):
-        assert client.get("/health").status_code == 200
-
-        def crash():
-            raise RuntimeError("simulated GPU failure")
-
-        worker.engine.step = crash
-        with pytest.raises(httpx.HTTPError):
-            client.post("/v1/chat/completions", json=body(), timeout=0.5)
+        payload = body(max_tokens=10_000, ignore_eos=True, stream=streaming)
+        if streaming:
+            with client.stream("POST", CHAT, json=payload) as r, pytest.raises(CUT_OFF):
+                lines = r.iter_lines()
+                next(lines)
+                worker.engine.step = crash
+                for _ in lines:
+                    pass
+        else:
+            timer = threading.Timer(0.3, setattr, (worker.engine, "step", crash))
+            timer.start()
+            assert client.post(CHAT, json=payload, timeout=5).status_code == 500
+        assert client.post(CHAT, json=body(), timeout=5).status_code == 500
         assert client.get("/health").status_code == 503

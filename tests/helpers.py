@@ -10,6 +10,10 @@ import uvicorn
 from simworker.engine import EngineConfig
 from simworker.server import Worker, create_app
 
+# The connection was cut. Expecting httpx.HTTPError instead would also accept a
+# timeout, so a test for cut connections would pass when they hang.
+CUT_OFF = (httpx.RemoteProtocolError, httpx.ReadError)
+
 
 @contextmanager
 def serve(

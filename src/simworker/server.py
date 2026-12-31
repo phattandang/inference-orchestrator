@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -18,6 +19,8 @@ from pydantic import BaseModel, Field
 
 from simworker.engine import Engine, EngineConfig, Output, Request
 from simworker.tokens import encode_chat
+
+log = logging.getLogger("simworker")
 
 LATENCY_BUCKETS = (
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 20, 40, 80, 160, 640,
@@ -48,6 +51,10 @@ class ChatRequest(BaseModel):
     ignore_eos: bool = False
 
 
+class EngineDeadError(Exception):
+    """The engine has crashed, so no request can be served. Named as in vLLM."""
+
+
 class Worker:
     """Runs the engine in real time and hands tokens to waiting HTTP requests."""
 
@@ -60,7 +67,8 @@ class Worker:
         # computer is overloaded and measured latencies cannot be trusted.
         self.lag_s = 0.0
         self.max_lag_s = 0.0
-        self._streams: dict[Request, asyncio.Queue[Output]] = {}
+        self._streams: dict[Request, asyncio.Queue[Output | EngineDeadError]] = {}
+        self._dead = False
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
 
@@ -92,6 +100,15 @@ class Worker:
         return limit is not None and self.engine.num_unfinished >= limit
 
     async def _run(self) -> None:
+        try:
+            await self._run_steps()
+        except Exception:
+            log.exception("the engine crashed")
+            self._dead = True
+            for stream in self._streams.values():  # or these would wait forever
+                stream.put_nowait(EngineDeadError())
+
+    async def _run_steps(self) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time()
         while True:
@@ -113,6 +130,8 @@ class Worker:
 
     async def generate(self, req: Request) -> AsyncIterator[Output]:
         """Yield tokens as they are produced; closing this early aborts the request."""
+        if self._dead:
+            raise EngineDeadError
         start = time.perf_counter()
         stream = self._streams[req] = asyncio.Queue()
         self.engine.add(req)
@@ -121,6 +140,8 @@ class Worker:
         try:
             while True:
                 output = await stream.get()
+                if isinstance(output, EngineDeadError):
+                    raise output
                 if first:
                     self.ttft.observe(time.perf_counter() - start)
                     first = False
@@ -188,6 +209,10 @@ def create_app(worker: Worker, startup_delay_s: float = 0.0) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan)
 
+    @app.exception_handler(EngineDeadError)
+    async def engine_dead(*_):
+        return error(500, "The engine has crashed.", "InternalServerError")
+
     @app.get("/health")
     async def health():
         return Response(status_code=200 if worker.healthy else 503)
@@ -226,7 +251,7 @@ def create_app(worker: Worker, startup_delay_s: float = 0.0) -> FastAPI:
 
         req = Request(prompt, max_tokens, body.ignore_eos)
         head = {
-            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "id": f"chatcmpl-{http.headers.get('X-Request-Id') or uuid.uuid4().hex}",
             "created": int(time.time()),
             "model": worker.model,
         }

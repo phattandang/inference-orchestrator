@@ -7,22 +7,23 @@ import threading
 from collections import Counter
 from contextlib import contextmanager
 
+import aiohttp
 import httpx
 import pytest
 from aiohttp import web
 
-from gateway.registry import Registry
+from gateway.registry import Registry, Worker
 from gateway.routing import RoundRobin
 from gateway.server import Gateway
-from helpers import body, metric, serve, wait_until
+from helpers import CUT_OFF, body, metric, serve, wait_until
 
 CHAT = "/v1/chat/completions"
 
 
 @contextmanager
-def serve_app(app: web.Application):
+def serve_app(app: web.Application, loop: asyncio.AbstractEventLoop | None = None):
     """Run an aiohttp app in a thread, set up the way `main` does it."""
-    loop = asyncio.new_event_loop()
+    loop = loop or asyncio.new_event_loop()
     runner = web.AppRunner(app, handler_cancellation=True, access_log=None, shutdown_timeout=1)
 
     async def start() -> int:
@@ -46,10 +47,28 @@ def serve_app(app: web.Application):
 def gateway(*urls, healthy: int | None = None):
     """Run a gateway and wait until `healthy` workers (default: all) are up."""
     gw = Gateway(Registry(str(u) for u in urls), RoundRobin())
-    with serve_app(gw.app()) as url, httpx.Client(base_url=url, timeout=30) as client:
+    gw.test_loop = asyncio.new_event_loop()
+    with serve_app(gw.app(), gw.test_loop) as url, httpx.Client(base_url=url, timeout=30) as client:
         target = len(gw.registry.workers) if healthy is None else healthy
         wait_until(lambda: sum(w.healthy for w in gw.registry.workers) == target, 10)
         yield client, gw
+
+
+def add_worker(gw: Gateway, url) -> Worker:
+    """Add a worker the way an autoscaler would, and wait until it is up."""
+
+    async def add() -> Worker:
+        return gw.registry.add(str(url))
+
+    worker = asyncio.run_coroutine_threadsafe(add(), gw.test_loop).result(5)
+    wait_until(lambda: worker.healthy, 5)
+    return worker
+
+
+def hang(worker) -> None:
+    """Stop a simulated worker's engine but leave its connections open."""
+    task = worker._task
+    task.get_loop().call_soon_threadsafe(task.cancel)
 
 
 def free_port() -> int:
@@ -71,12 +90,14 @@ def worker_process(*args):
         process.wait()
 
 
-def broken_worker(calls: list, before: bytes = b"") -> web.Application:
-    """Looks healthy, but sends `before` and then hangs up on every chat request."""
+def broken_worker(calls: list, before: bytes = b"", status: int | None = None) -> web.Application:
+    """Looks healthy, but on chat requests answers `status`, or sends `before` and hangs up."""
 
     async def chat(request: web.Request):
         calls.append(1)
         await request.read()
+        if status:
+            return web.json_response({"error": {"code": status}}, status=status)
         response = web.StreamResponse()
         await response.prepare(request)
         if before:
@@ -204,12 +225,10 @@ def test_crash_retries_unstarted_requests_and_cuts_off_started_ones():
             wait_until(lambda: gw.registry.workers[0].in_flight == 2)
 
             # Only now does a second worker join, so both went to the doomed one.
-            spare = Registry([str(ok.base_url)]).workers[0]
-            spare.healthy, spare.models = True, ("sim",)
-            gw.registry.workers.append(spare)
+            spare = add_worker(gw, ok.base_url)
             process.kill()
 
-            with pytest.raises(httpx.HTTPError):
+            with pytest.raises(CUT_OFF):
                 for _ in lines:
                     pass
             thread.join(10)
@@ -259,7 +278,7 @@ def test_answer_that_already_started_is_never_retried():
     calls = []
     with serve_app(broken_worker(calls, b"data: {}\n\n")) as a, serve() as (b, _):
         with gateway(a, b.base_url) as (client, gw):
-            with pytest.raises(httpx.HTTPError):
+            with pytest.raises(CUT_OFF):
                 client.post(CHAT, json=body(stream=True))
             assert len(calls) == 1
             text = client.get("/metrics").text
@@ -273,3 +292,100 @@ def test_metrics_show_worker_state():
         assert metric(client, "gateway:worker_healthy") == 1
         assert metric(client, "gateway:in_flight") == 0
         assert metric(client, "gateway:requests_total") == 1
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_requests_on_a_hung_worker_are_not_stuck(started):
+    with serve() as (a, stuck), serve() as (b, _), gateway(a.base_url) as (client, gw):
+        payload = body(max_tokens=300, ignore_eos=True, stream=True)
+        if started:
+            with client.stream("POST", CHAT, json=payload) as r:
+                lines = r.iter_lines()
+                next(lines)
+                hang(stuck)
+                with pytest.raises(CUT_OFF):
+                    for _ in lines:
+                        pass
+        else:
+            hang(stuck)
+            result = {}
+            thread = threading.Thread(target=lambda: result.update(r=client.post(CHAT, json=payload)))
+            thread.start()
+            wait_until(lambda: gw.registry.workers[0].in_flight == 1)
+            spare = add_worker(gw, b.base_url)
+            thread.join(15)
+            assert result["r"].headers["x-worker"] == spare.url
+            assert result["r"].text.rstrip().endswith("[DONE]")
+        assert gw.registry.workers[0].in_flight == 0
+
+
+def test_full_worker_passes_requests_to_a_free_one():
+    none = {"max_num_queued_reqs": 0}
+    with serve(**none) as (full, _), serve(**none) as (full2, _), serve() as (free, _):
+        with gateway(full.base_url, full2.base_url, free.base_url) as (client, _):
+            replies = [client.post(CHAT, json=body(max_tokens=1)) for _ in range(4)]
+            assert [r.status_code for r in replies] == [200] * 4
+        with gateway(full.base_url) as (client, _):
+            r = client.post(CHAT, json=body())
+            assert r.status_code == 503
+            assert r.json()["error"]["message"] == "Request queue is full."
+            assert r.headers["retry-after"] == "1"
+
+
+def test_worker_that_answers_with_errors_is_retried_elsewhere_but_only_once():
+    calls = []
+    with serve_app(broken_worker(calls, status=500)) as bad, serve() as (ok, _):
+        with gateway(bad, ok.base_url) as (client, _):
+            assert client.post(CHAT, json=body(max_tokens=1)).status_code == 200
+        with serve_app(broken_worker(calls, status=500)) as bad2:
+            with serve_app(broken_worker(calls, status=500)) as bad3:
+                calls.clear()
+                with gateway(bad, bad2, bad3) as (client, _):
+                    assert client.post(CHAT, json=body()).status_code == 500
+                    assert len(calls) == 2
+
+
+def test_removed_worker_finishes_its_requests_but_gets_no_more():
+    with serve() as (a, _), serve() as (b, _), gateway(a.base_url, b.base_url) as (client, gw):
+        leaving, staying = gw.registry.workers
+        payload = body(max_tokens=100, ignore_eos=True, stream=True)
+        with client.stream("POST", CHAT, json=payload) as r:
+            assert r.headers["x-worker"] == leaving.url
+            lines = r.iter_lines()
+            next(lines)
+            gw.registry.remove(leaving)
+            for _ in range(3):
+                reply = client.post(CHAT, json=body(max_tokens=1))
+                assert reply.headers["x-worker"] == staying.url
+            assert [x for x in lines if x][-1] == "data: [DONE]"
+        wait_until(lambda: len(gw.registry._checks) == 1, 5)  # no longer watched
+
+
+def test_request_id_reaches_the_worker_and_the_client():
+    with serve() as (a, _), gateway(a.base_url) as (client, _):
+        r = client.post(CHAT, json=body(max_tokens=1), headers={"X-Request-Id": "abc-1"})
+        assert r.headers["x-request-id"] == "abc-1"
+        assert r.json()["id"] == "chatcmpl-abc-1"
+        ids = {client.post(CHAT, json=body(max_tokens=1)).headers["x-request-id"] for _ in "12"}
+        assert len(ids) == 2
+        assert client.post(CHAT, content=b"{").headers["x-request-id"]
+
+
+def test_clients_leaving_mid_answer_log_no_errors(caplog):
+    with serve() as (a, worker), gateway(a.base_url) as (client, gw):
+        payload = body(max_tokens=500, ignore_eos=True, stream=True)
+        url = str(client.base_url).rstrip("/")
+
+        async def leave_early() -> None:
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as http:
+
+                async def one(i: int) -> None:
+                    async with http.post(f"{url}{CHAT}", json=payload) as r:
+                        await r.content.readany()
+                        await asyncio.sleep(i * 0.003)
+
+                await asyncio.gather(*(one(i) for i in range(100)))
+
+        asyncio.run(leave_early())
+        wait_until(lambda: worker.engine.num_unfinished == gw.registry.workers[0].in_flight == 0)
+        assert not caplog.records
