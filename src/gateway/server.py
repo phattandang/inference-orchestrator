@@ -11,7 +11,7 @@ from prometheus_client import CollectorRegistry, Counter, generate_latest
 from prometheus_client.core import GaugeMetricFamily
 
 from gateway.registry import Registry, Worker, describe
-from gateway.routing import Policy, RoundRobin
+from gateway.routing import POLICIES, Policy
 
 log = logging.getLogger("gateway")
 
@@ -153,6 +153,10 @@ class Gateway:
             return outcome, response
         finally:
             worker.in_flight -= 1
+            if outcome in ("unreachable", "dropped", "interrupted") or (
+                outcome.startswith("5") and outcome != "503"
+            ):
+                self.policy.forget(worker)
             self.requests.labels(worker.url, outcome).inc()
             if upstream is not None:
                 # Unless the answer is complete, this disconnects from the
@@ -231,9 +235,10 @@ def main() -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--worker", action="append", required=True, metavar="URL", help="repeatable")
+    p.add_argument("--policy", choices=POLICIES, default="round-robin")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    gateway = Gateway(Registry(a.worker), RoundRobin())
+    gateway = Gateway(Registry(a.worker), POLICIES[a.policy]())
     # handler_cancellation: when a client disconnects, stop its work too.
     web.run_app(
         gateway.app(), host=a.host, port=a.port, handler_cancellation=True, access_log=None

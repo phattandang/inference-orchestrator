@@ -26,12 +26,14 @@ class Fleet:
 
 
 @contextmanager
-def local_fleet(num_workers: int, timeout_s: float = 60) -> Iterator[Fleet]:
+def local_fleet(
+    num_workers: int, policy: str = "round-robin", timeout_s: float = 60
+) -> Iterator[Fleet]:
     ports = _free_ports(num_workers + 1)
     urls = [f"http://127.0.0.1:{p}" for p in ports]
     fleet = Fleet(urls[0], urls[1:])
     commands = [["simworker", "--port", str(p)] for p in ports[1:]]
-    commands.append(["gateway", "--port", str(ports[0])])
+    commands.append(["gateway", "--port", str(ports[0]), "--policy", policy])
     for worker in fleet.workers:
         commands[-1] += ["--worker", worker]
     processes = []

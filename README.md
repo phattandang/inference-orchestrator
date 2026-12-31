@@ -1,8 +1,8 @@
 # Inference orchestrator
 
 An orchestration layer for vLLM, in progress. Today it is a streaming gateway
-with health checks, round-robin routing and failover. Prefix-aware routing,
-autoscaling and fairness between requests are planned but not built yet.
+with health checks, failover, and round-robin or prefix-aware routing. Load
+balancing, autoscaling and fairness between requests are planned but not built yet.
 
 It is developed against a simulated vLLM worker, so it needs no GPU and costs
 nothing to run. It has not been run against real vLLM yet.
@@ -12,7 +12,8 @@ nothing to run. It has not been run against real vLLM yet.
 - [x] Phase 1.1: simulated vLLM worker (`src/simworker`)
 - [x] Phase 1.2: gateway with round-robin routing (`src/gateway`)
 - [x] Phase 1.3: load generator and round-robin baseline (`src/loadgen`)
-- [ ] Phase 2: prefix-aware routing
+- [x] Phase 2.1: prefix matching (`src/gateway/routing.py`)
+- [ ] Phase 2.2: load balancing
 
 ## Run it
 
@@ -55,10 +56,27 @@ the gateway's warnings, so one request can be followed through all the logs.
 Workers are checked every second. There is no authentication, rate limiting or
 queueing yet, so keep it on `127.0.0.1`.
 
-## Routing baseline
+## Routing
+
+Choose a policy with `--policy` when you start the gateway:
+
+- **`round-robin`** (default): workers take turns.
+- **`prefix`**: the worker that was sent the longest matching start of the prompt
+  gets it, because it can probably reuse that work from its cache. Requests that
+  match nothing take turns.
+
+The gateway cannot see the workers' caches. It remembers what it sent to each
+worker, as hashes of 256-character chunks, and forgets the oldest first. When a
+worker fails, everything remembered about it is dropped. A wrong guess costs
+speed, never a wrong answer.
+
+**`prefix` ignores load, so do not use it for real traffic yet.** If every request
+starts with the same text, they all go to one worker.
+
+### Results
 
 ```
-uv run python -m loadgen --scenario agents
+uv run python -m loadgen --policy prefix --scenario agents
 ```
 
 This starts its own workers and gateway, sends traffic for 40 seconds, prints a
@@ -66,17 +84,21 @@ table and shuts everything down. `--seeds 1 2 3` repeats it with different
 traffic, and `--save FILE` keeps the results. The same seed always sends the same
 traffic, so routing policies can be compared fairly.
 
-Round-robin baseline: 8 workers, averages of seeds 1-3, details in
-`results/round-robin`.
+8 workers, averages of seeds 1-3, details in `results/`:
 
-| Scenario | TTFT p50 | TTFT p95 | Answer p50 | Cache hits | Best possible |
-|---|---|---|---|---|---|
-| `chat`: short instructions, growing conversations | 70 ms | 157 ms | 1.96 s | 54% | 90% |
-| `agents`: long shared instructions, many quick steps | 195 ms | 716 ms | 1.50 s | 61% | 92% |
-| `documents`: nothing shared | 298 ms | 389 ms | 2.50 s | 0% | 0% |
+| Scenario | Policy | TTFT p50 | TTFT p95 | Answer p50 | Cache hits | Busiest worker |
+|---|---|---|---|---|---|---|
+| `chat`: short instructions, growing conversations | round-robin | 70 ms | 157 ms | 1.96 s | 54% | 1.0x |
+| | prefix | 39 ms | 55 ms | 1.91 s | 90% | 2.4x |
+| `agents`: long shared instructions, many quick steps | round-robin | 195 ms | 716 ms | 1.50 s | 61% | 1.0x |
+| | prefix | 72 ms | 135 ms | 0.94 s | 92% | 2.5x |
+| `documents`: nothing shared | round-robin | 298 ms | 389 ms | 2.50 s | 0% | 1.0x |
+| | prefix | 296 ms | 386 ms | 2.50 s | 0% | 1.0x |
 
 TTFT is the time to the first token; p95 means 95% of requests were at least this
-fast. "Best possible" assumes every worker shares one cache that never fills up.
+fast. "Busiest worker" is its number of requests compared with an even share. Even
+one shared cache that never fills up could not beat 90% cache hits for `chat` and
+92% for `agents`, so `prefix` reaches the limit in both.
 The scenarios are in `src/loadgen/workload.py`; they are plausible guesses, not
 recordings of real users.
 
@@ -131,6 +153,9 @@ rounds). The simulated workers' speed caps both numbers.
 - The gateway is a single process, and what it knows about workers is in its own
   memory. Several gateways would not share it.
 - Only `/v1/chat/completions` is relayed.
+- `prefix` assumes that a worker's cache holds about 65,000 tokens
+  (`CHUNKS_PER_WORKER`), which fits the simulated workers. If the real cache is
+  much smaller or larger, routing gets somewhat worse.
 - A worker that passes health checks but fails every request, or never answers,
   stays in rotation. This matters more once routing prefers the least busy
   worker, because a worker that fails fast always looks idle.

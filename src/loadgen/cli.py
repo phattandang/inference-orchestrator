@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from statistics import mean
 
+from gateway.routing import POLICIES
 from loadgen.fleet import local_fleet
 from loadgen.report import Summary, summarize
 from loadgen.runner import play
@@ -21,13 +22,16 @@ COLUMNS: list[tuple[str, Callable[[Summary], float], str]] = [
     ("tokens/s", lambda s: s.output_tokens_per_s, ".0f"),
     ("cache hit %", lambda s: s.cache_hit_rate * 100, ".0f"),
     ("best hit %", lambda s: s.best_cache_hit_rate * 100, ".0f"),
+    ("busiest worker", lambda s: s.busiest_worker_share, ".1f"),  # times its fair share
 ]
 
 
-def benchmark(scenario: str, workers: int, duration_s: float, warmup_s: float, seed: int):
+def benchmark(
+    scenario: str, policy: str, workers: int, duration_s: float, warmup_s: float, seed: int
+) -> Summary:
     """Run one scenario on a fresh fleet, so no run inherits another's caches."""
     sessions = make_sessions(SCENARIOS[scenario], duration_s, seed)
-    with local_fleet(workers) as fleet:
+    with local_fleet(workers, policy) as fleet:
         run = asyncio.run(play(fleet.url, "sim-8b", sessions, duration_s))
         lag = max(fleet.worker_metric("sim:max_lag_seconds"))
     return summarize(run, warmup_s, duration_s, workers, lag)
@@ -55,6 +59,7 @@ def table(results: dict[str, list[Summary]]) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(prog="loadgen", description="Benchmark a simulated fleet.")
     p.add_argument("--scenario", nargs="+", choices=SCENARIOS, default=list(SCENARIOS))
+    p.add_argument("--policy", choices=POLICIES, default="round-robin")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--duration", type=float, default=40, help="seconds of traffic per run")
     p.add_argument("--warmup", type=float, default=10, help="seconds left out of the results")
@@ -67,14 +72,14 @@ def main() -> None:
     results: dict[str, list[Summary]] = {}
     for scenario in a.scenario:
         for seed in a.seeds:
-            s = benchmark(scenario, a.workers, a.duration, a.warmup, seed)
+            s = benchmark(scenario, a.policy, a.workers, a.duration, a.warmup, seed)
             results.setdefault(scenario, []).append(s)
             print(f"{scenario} seed {seed}: {s.requests} requests, peak {s.peak_in_flight} at once")
             for warning in s.warnings:
                 print(f"  WARNING, do not trust this run: {warning}")
     print("\n" + table(results))
     if a.save:
-        settings = {k: getattr(a, k) for k in ("workers", "duration", "warmup", "seeds")}
+        settings = {k: getattr(a, k) for k in ("policy", "workers", "duration", "warmup", "seeds")}
         data = {
             "settings": settings,
             "scenarios": {name: asdict(SCENARIOS[name]) for name in results},

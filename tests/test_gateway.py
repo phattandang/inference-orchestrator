@@ -13,7 +13,7 @@ import pytest
 from aiohttp import web
 
 from gateway.registry import Registry, Worker
-from gateway.routing import RoundRobin
+from gateway.routing import POLICIES
 from gateway.server import Gateway
 from helpers import CUT_OFF, body, metric, serve, wait_until
 
@@ -44,9 +44,9 @@ def serve_app(app: web.Application, loop: asyncio.AbstractEventLoop | None = Non
 
 
 @contextmanager
-def gateway(*urls, healthy: int | None = None):
+def gateway(*urls, healthy: int | None = None, policy: str = "round-robin"):
     """Run a gateway and wait until `healthy` workers (default: all) are up."""
-    gw = Gateway(Registry(str(u) for u in urls), RoundRobin())
+    gw = Gateway(Registry(str(u) for u in urls), POLICIES[policy]())
     gw.test_loop = asyncio.new_event_loop()
     with serve_app(gw.app(), gw.test_loop) as url, httpx.Client(base_url=url, timeout=30) as client:
         target = len(gw.registry.workers) if healthy is None else healthy
@@ -389,3 +389,60 @@ def test_clients_leaving_mid_answer_log_no_errors(caplog):
         asyncio.run(leave_early())
         wait_until(lambda: worker.engine.num_unfinished == gw.registry.workers[0].in_flight == 0)
         assert not caplog.records
+
+
+def test_prefix_policy_reuses_the_workers_cache():
+    system = {"role": "system", "content": "Follow these rules. " * 200}
+    with serve() as (a, _), serve() as (b, _), serve() as (c, _):
+        with gateway(a.base_url, b.base_url, c.base_url, policy="prefix") as (client, _):
+            messages = [system]
+            seen = set()
+            for turn in range(4):
+                messages.append({"role": "user", "content": f"question {turn} " * 20})
+                payload = body(max_tokens=20, ignore_eos=True) | {"messages": messages}
+                r = client.post(CHAT, json=payload)
+                seen.add(r.headers["x-worker"])
+                usage = r.json()["usage"]
+                if turn:
+                    # Everything up to the end of the last answer, in full blocks.
+                    assert usage["prompt_tokens_details"]["cached_tokens"] >= previous - 32
+                previous = usage["total_tokens"]
+                messages.append(r.json()["choices"][0]["message"])
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("failure", ["cut", "status", "unreachable"])
+def test_prefix_policy_does_not_go_back_to_a_worker_that_failed(failure):
+    """Or every turn of the conversation would fail there first."""
+    calls = []
+    app = broken_worker(calls, status=500 if failure == "status" else None)
+    with serve() as (good, _), serve_app(app) as bad:
+        with gateway(bad, good.base_url, policy="prefix") as (client, gw):
+            broken = gw.registry.workers[0]
+            if failure == "unreachable":
+                broken.url = f"http://127.0.0.1:{free_port()}"
+            for _ in range(3):
+                r = client.post(CHAT, json=body("long prompt " * 100, max_tokens=2))
+                assert r.status_code == 200
+                assert r.headers["x-worker"] == str(good.base_url).rstrip("/")
+    assert len(calls) == (failure != "unreachable")
+
+
+def test_prefix_policy_leaves_a_worker_that_failed_during_an_answer():
+    prompt = body("long prompt " * 100, max_tokens=2)
+    with serve() as (good, _), serve_app(broken_worker([], before=b"data: ")) as bad:
+        with gateway(bad, good.base_url, policy="prefix") as (client, _):
+            with pytest.raises(CUT_OFF):
+                client.post(CHAT, json=prompt)
+            assert client.post(CHAT, json=prompt).status_code == 200
+
+
+def test_a_full_worker_keeps_its_conversations():
+    prompt = body("long prompt " * 100, max_tokens=2)
+    with serve(max_num_queued_reqs=1) as (a, busy), serve() as (b, _):
+        with gateway(a.base_url, b.base_url, policy="prefix") as (client, gw):
+            first = gw.registry.workers[0]
+            assert client.post(CHAT, json=prompt).headers["x-worker"] == first.url
+            busy.max_num_queued_reqs = 0
+            assert client.post(CHAT, json=prompt).headers["x-worker"] != first.url
+            assert gw.policy._sent[first]
