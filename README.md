@@ -11,7 +11,8 @@ nothing to run. It has not been run against real vLLM yet.
 
 - [x] Phase 1.1: simulated vLLM worker (`src/simworker`)
 - [x] Phase 1.2: gateway with round-robin routing (`src/gateway`)
-- [ ] Phase 1.3: load generator and baseline numbers
+- [x] Phase 1.3: load generator and round-robin baseline (`src/loadgen`)
+- [ ] Phase 2: prefix-aware routing
 
 ## Run it
 
@@ -47,6 +48,31 @@ including a worker's cold-start delay and KV-cache size.
 
 Workers are checked every second. There is no authentication, rate limiting or
 queueing yet, so keep it on `127.0.0.1`.
+
+## Routing baseline
+
+```
+uv run python -m loadgen --scenario agents
+```
+
+This starts its own workers and gateway, sends traffic for 40 seconds, prints a
+table and shuts everything down. `--seeds 1 2 3` repeats it with different
+traffic, and `--save FILE` keeps the results. The same seed always sends the same
+traffic, so routing policies can be compared fairly.
+
+Round-robin baseline: 8 workers, averages of seeds 1-3, details in
+`results/round-robin`.
+
+| Scenario | TTFT p50 | TTFT p95 | Answer p50 | Cache hits | Best possible |
+|---|---|---|---|---|---|
+| `chat`: short instructions, growing conversations | 70 ms | 157 ms | 1.96 s | 54% | 90% |
+| `agents`: long shared instructions, many quick steps | 195 ms | 716 ms | 1.50 s | 61% | 92% |
+| `documents`: nothing shared | 298 ms | 389 ms | 2.50 s | 0% | 0% |
+
+TTFT is the time to the first token; p95 means 95% of requests were at least this
+fast. "Best possible" assumes every worker shares one cache that never fills up.
+The scenarios are in `src/loadgen/workload.py`; they are plausible guesses, not
+recordings of real users.
 
 ## What is real and what is simulated
 

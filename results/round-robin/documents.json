@@ -1,0 +1,85 @@
+{
+  "settings": {
+    "workers": 8,
+    "duration": 40,
+    "warmup": 10,
+    "seeds": [
+      1,
+      2,
+      3
+    ]
+  },
+  "scenarios": {
+    "documents": {
+      "description": "one-off document summaries; nothing shared, so caching cannot help",
+      "sessions_per_s": 12.0,
+      "turns": [
+        1,
+        1
+      ],
+      "tenants": 0,
+      "system_tokens": 0,
+      "user_tokens": [
+        1500,
+        3500
+      ],
+      "output_tokens": [
+        80,
+        200
+      ],
+      "think_s": 0.0
+    }
+  },
+  "results": {
+    "documents": [
+      {
+        "requests": 343,
+        "failed": 0,
+        "ttft_p50_s": 0.29132970000136993,
+        "ttft_p95_s": 0.3883545000026061,
+        "ttft_p99_s": 0.4047513000004983,
+        "latency_p50_s": 2.4644078999990597,
+        "latency_p95_s": 3.8689741999987746,
+        "s_per_output_token": 0.01625101584160511,
+        "output_tokens_per_s": 1593.1333333333334,
+        "cache_hit_rate": 0.0,
+        "best_cache_hit_rate": 0.0,
+        "busiest_worker_share": 1.0029154518950438,
+        "peak_in_flight": 62,
+        "warnings": []
+      },
+      {
+        "requests": 353,
+        "failed": 0,
+        "ttft_p50_s": 0.2952076000001398,
+        "ttft_p95_s": 0.38788920000297367,
+        "ttft_p99_s": 0.4100737000007939,
+        "latency_p50_s": 2.507255799999257,
+        "latency_p95_s": 3.6837864000008267,
+        "s_per_output_token": 0.01600159847794514,
+        "output_tokens_per_s": 1665.2333333333333,
+        "cache_hit_rate": 0.0,
+        "best_cache_hit_rate": 0.0,
+        "busiest_worker_share": 1.019830028328612,
+        "peak_in_flight": 47,
+        "warnings": []
+      },
+      {
+        "requests": 335,
+        "failed": 0,
+        "ttft_p50_s": 0.30855349999910686,
+        "ttft_p95_s": 0.3899018999982218,
+        "ttft_p99_s": 0.4079349999992701,
+        "latency_p50_s": 2.5414772000003722,
+        "latency_p95_s": 3.848700099999405,
+        "s_per_output_token": 0.016427000004293597,
+        "output_tokens_per_s": 1563.8,
+        "cache_hit_rate": 0.0,
+        "best_cache_hit_rate": 0.0,
+        "busiest_worker_share": 1.0029850746268656,
+        "peak_in_flight": 61,
+        "warnings": []
+      }
+    ]
+  }
+}
