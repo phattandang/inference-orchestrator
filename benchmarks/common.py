@@ -2,52 +2,37 @@
 
 import asyncio
 import re
-import socket
-import subprocess
-import sys
 import time
 
 import aiohttp
 
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from loadgen.fleet import Program, failure
 
 
 def url(port: int) -> str:
     return f"http://127.0.0.1:{port}"
 
 
-def start_worker(port: int, *args: str) -> subprocess.Popen:
-    cmd = [sys.executable, "-m", "simworker", "--model", "sim", "--port", str(port)]
-    return subprocess.Popen([*cmd, *args])
+def start_worker(port: int, *args: str) -> Program:
+    return Program("simworker", "--model", "sim", "--port", str(port), *args)
 
 
-def start_gateway(port: int, worker_ports: list[int]) -> subprocess.Popen:
-    cmd = [sys.executable, "-m", "gateway", "--port", str(port)]
-    for p in worker_ports:
-        cmd += ["--worker", url(p)]
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def start_gateway(port: int, worker_ports: list[int]) -> Program:
+    workers = [arg for p in worker_ports for arg in ("--worker", url(p))]
+    return Program("gateway", "--port", str(port), *workers)
 
 
-def stop(processes: list[subprocess.Popen]) -> None:
-    for p in processes:
-        p.kill()
-    for p in processes:
-        p.wait()
-
-
-def session() -> aiohttp.ClientSession:
+def session(timeout_s: float = 60) -> aiohttp.ClientSession:
     return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(limit=0), timeout=aiohttp.ClientTimeout(total=60)
+        connector=aiohttp.TCPConnector(limit=0), timeout=aiohttp.ClientTimeout(total=timeout_s)
     )
 
 
-async def wait_healthy(http: aiohttp.ClientSession, gateway: str, count: int) -> None:
+async def wait_healthy(
+    http: aiohttp.ClientSession, gateway: str, count: int, programs: list[Program]
+) -> None:
     end = time.monotonic() + 40
-    while time.monotonic() < end:
+    while time.monotonic() < end and all(p.running for p in programs):
         try:
             async with http.get(f"{gateway}/workers") as r:
                 if sum(w["healthy"] for w in await r.json()) == count:
@@ -55,7 +40,7 @@ async def wait_healthy(http: aiohttp.ClientSession, gateway: str, count: int) ->
         except aiohttp.ClientError:
             pass  # the gateway itself is still starting
         await asyncio.sleep(0.05)
-    raise SystemExit("the workers never became healthy")
+    raise failure("The workers never became healthy.", programs)
 
 
 async def ask(
@@ -80,6 +65,8 @@ async def ask(
                 tail = (tail + chunk)[-4000:]
             if r.status != 200:
                 return f"http_{r.status}", first
+    except TimeoutError:
+        return "timed_out", first
     except (aiohttp.ClientError, ConnectionError):
         return "cut_off", first
     # A 200 is not enough: check that the answer has its ending.

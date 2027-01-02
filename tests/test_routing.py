@@ -223,4 +223,5 @@ def test_balanced_routing_still_reuses_caches():
     sessions = make_sessions(SCENARIOS["agents"], 20, 1)
     _, _, hits = play(POLICIES["balanced"](), sessions, 20)
     _, _, most = play(POLICIES["prefix"](), sessions, 20)
+    assert most > 0.8
     assert hits > most - 0.05

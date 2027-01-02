@@ -26,11 +26,18 @@ class Worker:
     in_flight: int = 0  # requests this gateway currently has open
     unread_tokens: int = 0  # estimated prompt tokens it still has to read for them
     failed_checks: int = 0
+    failures: int = 0  # requests it failed in a row; see pausing.py
+    paused_until: float | None = None  # stays set until a trial request succeeds
+    trials: int = 0  # open requests that were sent to it while paused
     _waits: set[asyncio.Timeout] = field(default_factory=set, repr=False)
 
     @property
     def lost(self) -> bool:
         return self.failed_checks >= FAILURES_BEFORE_LOST
+
+    @property
+    def paused(self) -> bool:
+        return self.paused_until is not None
 
     async def until_lost[T](self, reply: Awaitable[T]) -> T:
         """Wait for this worker's reply, or raise TimeoutError once it is lost."""
@@ -121,6 +128,9 @@ class Registry:
             return
         if not worker.healthy:
             log.info("worker %s is up, serving %s", worker.url, ", ".join(models))
+            # It was probably restarted, so earlier failures say little about it.
+            worker.failures = 0
+            worker.paused_until = None
         worker.failed_checks = 0
         worker.models = models
         worker.healthy = True

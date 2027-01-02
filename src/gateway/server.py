@@ -10,8 +10,9 @@ from aiohttp import web
 from prometheus_client import CollectorRegistry, Counter, generate_latest
 from prometheus_client.core import GaugeMetricFamily
 
+from gateway.pausing import Pausing
 from gateway.registry import Registry, Worker, describe
-from gateway.routing import POLICIES, Policy, Route
+from gateway.routing import DEFAULT_POLICY, POLICIES, Policy, Route
 
 log = logging.getLogger("gateway")
 
@@ -23,6 +24,10 @@ KEEPALIVE_S = 3.0
 # A request that crashes workers must not be allowed to take them all down.
 MAX_FAILED_ATTEMPTS = 2
 
+# For aiohttp, wherever the gateway is started. handler_cancellation: when a
+# client disconnects, stop its work too.
+RUN_OPTIONS = {"handler_cancellation": True, "access_log": None}
+
 CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 WORKER_ERRORS = (aiohttp.ClientError, TimeoutError, ConnectionError)
 
@@ -31,6 +36,7 @@ class Gateway:
     def __init__(self, registry: Registry, policy: Policy):
         self.registry = registry
         self.policy = policy
+        self.pausing = Pausing(registry)
         self.metrics = CollectorRegistry()
         self.metrics.register(self)
         self.requests = Counter(
@@ -84,9 +90,13 @@ class Gateway:
 
         tried: set[Worker] = set()
         failures = 0
+        some_full = False
         failure: web.Response | None = None  # the last error a worker answered with
         while failures < MAX_FAILED_ATTEMPTS:
-            workers = [w for w in self.registry.available(model) if w not in tried]
+            left = [w for w in self.registry.available(model) if w not in tried]
+            # A paused worker is the last resort. But if others were only full,
+            # the client had better try again later.
+            workers = self.pausing.ready(left) or ([] if some_full else left)
             if not workers:
                 if failure is not None:
                     return failure
@@ -102,6 +112,7 @@ class Gateway:
             # The request did no harm if the worker was away (unreachable) or
             # full (503), so it may go on to any number of others.
             failures += outcome not in ("unreachable", "503")
+            some_full = some_full or outcome == "503"
         return failure or error(502, "Workers failed while handling this request.")
 
     async def _attempt(
@@ -112,6 +123,7 @@ class Gateway:
         outcome = "cancelled"
         upstream = None
         route.opened()
+        trial = self.pausing.opened(worker)
         try:
             # Wait for the first piece of output before answering the client.
             # Until then, another worker can still take over.
@@ -155,6 +167,7 @@ class Gateway:
             return outcome, response
         finally:
             route.closed()
+            self.pausing.closed(worker, trial, outcome)
             if outcome == "503":
                 self.policy.refused(route)
             elif outcome in ("unreachable", "dropped", "interrupted") or outcome.startswith("5"):
@@ -201,7 +214,7 @@ class Gateway:
         return web.Response(status=200 if ok else 503)
 
     async def list_workers(self, _: web.Request) -> web.Response:
-        fields = ("url", "healthy", "models", "in_flight", "unread_tokens")
+        fields = ("url", "healthy", "paused", "models", "in_flight", "unread_tokens")
         return web.json_response(
             [{f: getattr(w, f) for f in fields} for w in self.registry.workers]
         )
@@ -212,15 +225,20 @@ class Gateway:
     def collect(self):
         """Prometheus hook, called on each scrape."""
         healthy = GaugeMetricFamily("gateway:worker_healthy", "1 if healthy.", labels=["worker"])
+        paused = GaugeMetricFamily(
+            "gateway:worker_paused", "1 if it kept failing requests.", labels=["worker"]
+        )
         in_flight = GaugeMetricFamily("gateway:in_flight", "Open requests.", labels=["worker"])
         unread = GaugeMetricFamily(
             "gateway:unread_tokens", "Estimated prompt tokens still to read.", labels=["worker"]
         )
         for w in self.registry.workers:
             healthy.add_metric([w.url], w.healthy)
+            paused.add_metric([w.url], w.paused)
             in_flight.add_metric([w.url], w.in_flight)
             unread.add_metric([w.url], w.unread_tokens)
         yield healthy
+        yield paused
         yield in_flight
         yield unread
 
@@ -242,11 +260,8 @@ def main() -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--worker", action="append", required=True, metavar="URL", help="repeatable")
-    p.add_argument("--policy", choices=POLICIES, default="round-robin")
+    p.add_argument("--policy", choices=POLICIES, default=DEFAULT_POLICY)
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     gateway = Gateway(Registry(a.worker), POLICIES[a.policy]())
-    # handler_cancellation: when a client disconnects, stop its work too.
-    web.run_app(
-        gateway.app(), host=a.host, port=a.port, handler_cancellation=True, access_log=None
-    )
+    web.run_app(gateway.app(), host=a.host, port=a.port, **RUN_OPTIONS)

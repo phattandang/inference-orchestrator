@@ -124,7 +124,7 @@ def test_percentile():
 
 def test_local_fleet_serves_a_scenario_evenly():
     sessions = make_sessions(SCENARIOS["agents"], 4, 1)
-    with local_fleet(3) as fleet:
+    with local_fleet(3, "round-robin") as fleet:
         run = asyncio.run(play(fleet.url, "sim-8b", sessions, 4))
         assert len(fleet.worker_metric("sim:max_lag_seconds")) == 3
     assert run.records and all(r.ok for r in run.records)

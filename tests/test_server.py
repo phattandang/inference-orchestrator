@@ -5,7 +5,7 @@ import time
 import httpx
 import pytest
 
-from helpers import CUT_OFF, body, metric, serve, wait_until
+from helpers import CUT_OFF, body, give_up_on_full_answer, metric, serve, wait_until
 
 CHAT = "/v1/chat/completions"
 
@@ -69,8 +69,7 @@ def test_disconnecting_client_frees_the_gpu(streaming):
                 next(lines)
                 assert metric(client, "vllm:num_requests_running") == 1
         else:
-            with pytest.raises(httpx.ReadTimeout):
-                client.post(CHAT, json=payload, timeout=0.3)
+            give_up_on_full_answer(client, CHAT, payload, worker)
         wait_until(lambda: metric(client, "vllm:num_requests_running") == 0)
         assert worker.engine.pool.usage == 0
 
@@ -104,12 +103,13 @@ def test_engine_crash_fails_open_requests_and_refuses_new_ones(streaming):
     with serve() as (client, worker):
         payload = body(max_tokens=10_000, ignore_eos=True, stream=streaming)
         if streaming:
-            with client.stream("POST", CHAT, json=payload) as r, pytest.raises(CUT_OFF):
+            with client.stream("POST", CHAT, json=payload) as r:
                 lines = r.iter_lines()
                 next(lines)
                 worker.engine.step = crash
-                for _ in lines:
-                    pass
+                with pytest.raises(CUT_OFF):
+                    for _ in lines:
+                        pass
         else:
             timer = threading.Timer(0.3, setattr, (worker.engine, "step", crash))
             timer.start()

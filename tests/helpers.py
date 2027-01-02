@@ -2,9 +2,11 @@
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import httpx
+import pytest
 import uvicorn
 
 from simworker.engine import EngineConfig
@@ -43,6 +45,15 @@ def serve(
 
 def body(content: str = "hello", **extra) -> dict:
     return {"model": "sim", "messages": [{"role": "user", "content": content}], **extra}
+
+
+def give_up_on_full_answer(client: httpx.Client, url: str, payload: dict, worker: Worker) -> None:
+    """Hang up while the worker is busy with an answer that is not streamed."""
+    with ThreadPoolExecutor() as pool:
+        reply = pool.submit(client.post, url, json=payload, timeout=1)
+        wait_until(lambda: worker.engine.num_unfinished == 1)
+        with pytest.raises(httpx.ReadTimeout):
+            reply.result()
 
 
 def metric(client: httpx.Client, name: str) -> float:

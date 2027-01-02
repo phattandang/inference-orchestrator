@@ -1,6 +1,5 @@
 import asyncio
 import json
-import socket
 import subprocess
 import sys
 import threading
@@ -15,8 +14,9 @@ from aiohttp import web
 
 from gateway.registry import Registry, Worker
 from gateway.routing import POLICIES
-from gateway.server import Gateway
-from helpers import CUT_OFF, body, metric, serve, wait_until
+from gateway.server import RUN_OPTIONS, Gateway
+from helpers import CUT_OFF, body, give_up_on_full_answer, metric, serve, wait_until
+from loadgen.fleet import free_ports
 
 CHAT = "/v1/chat/completions"
 
@@ -25,7 +25,7 @@ CHAT = "/v1/chat/completions"
 def serve_app(app: web.Application, loop: asyncio.AbstractEventLoop | None = None):
     """Run an aiohttp app in a thread, set up the way `main` does it."""
     loop = loop or asyncio.new_event_loop()
-    runner = web.AppRunner(app, handler_cancellation=True, access_log=None, shutdown_timeout=1)
+    runner = web.AppRunner(app, shutdown_timeout=1, **RUN_OPTIONS)
 
     async def start() -> int:
         await runner.setup()
@@ -72,16 +72,10 @@ def hang(worker) -> None:
     task.get_loop().call_soon_threadsafe(task.cancel)
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @contextmanager
 def worker_process(*args):
     """A worker in its own process, so a test can kill it."""
-    port = free_port()
+    (port,) = free_ports(1)
     cmd = [sys.executable, "-m", "simworker", "--model", "sim", "--port", str(port), *args]
     process = subprocess.Popen(cmd)
     try:
@@ -89,6 +83,13 @@ def worker_process(*args):
     finally:
         process.kill()
         process.wait()
+
+
+def attempts(client: httpx.Client, worker: Worker, outcome: str) -> float:
+    """How many requests the gateway sent to a worker that ended this way."""
+    start = f'gateway:requests_total{{outcome="{outcome}",worker="{worker.url}"}} '
+    lines = client.get("/metrics").text.splitlines()
+    return sum(float(x.removeprefix(start)) for x in lines if x.startswith(start))
 
 
 def broken_worker(calls: list, before: bytes = b"", status: int | None = None) -> web.Application:
@@ -194,14 +195,13 @@ def test_more_than_100_requests_at_once():
 def test_client_hanging_up_stops_the_worker(streaming):
     with serve() as (a, worker), gateway(a.base_url) as (client, gw):
         payload = body(max_tokens=10_000, ignore_eos=True, stream=streaming)
-        with pytest.raises(httpx.ReadTimeout):
-            if streaming:
-                with client.stream("POST", CHAT, json=payload) as r:
-                    lines = r.iter_lines()
-                    next(lines)
-                    assert worker.engine.num_unfinished == 1
-                    raise httpx.ReadTimeout("client gives up")
-            client.post(CHAT, json=payload, timeout=0.3)
+        if streaming:
+            with client.stream("POST", CHAT, json=payload) as r:
+                lines = r.iter_lines()  # httpx hangs up if this is garbage collected
+                next(lines)
+                assert worker.engine.num_unfinished == 1
+        else:
+            give_up_on_full_answer(client, CHAT, payload, worker)
         wait_until(lambda: worker.engine.num_unfinished == 0)
         wait_until(lambda: gw.registry.workers[0].in_flight == 0)
 
@@ -239,7 +239,7 @@ def test_crash_retries_unstarted_requests_and_cuts_off_started_ones():
 
 
 def test_dead_worker_is_skipped_and_returns_when_restarted():
-    port = free_port()
+    (port,) = free_ports(1)
     cmd = [sys.executable, "-m", "simworker", "--model", "sim", "--port", str(port)]
     process = subprocess.Popen(cmd)
     try:
@@ -260,7 +260,7 @@ def test_dead_worker_is_skipped_and_returns_when_restarted():
 
 
 def test_no_reachable_workers_gives_503():
-    with gateway(f"http://127.0.0.1:{free_port()}", healthy=0) as (client, _):
+    with gateway(f"http://127.0.0.1:{free_ports(1)[0]}", healthy=0) as (client, _):
         r = client.post(CHAT, json=body())
         assert r.status_code == 503
         assert r.headers["retry-after"] == "1"
@@ -389,6 +389,7 @@ def test_clients_leaving_mid_answer_log_no_errors(caplog):
 
         asyncio.run(leave_early())
         wait_until(lambda: worker.engine.num_unfinished == gw.registry.workers[0].in_flight == 0)
+        assert attempts(client, gw.registry.workers[0], "cancelled") == 100
         assert not caplog.records
 
 
@@ -415,18 +416,18 @@ def test_prefix_policy_reuses_the_workers_cache():
 @pytest.mark.parametrize("failure", ["cut", "status", "unreachable"])
 def test_prefix_policy_does_not_go_back_to_a_worker_that_failed(failure):
     """Or every turn of the conversation would fail there first."""
-    calls = []
-    app = broken_worker(calls, status=500 if failure == "status" else None)
+    outcome = {"cut": "dropped", "status": "500", "unreachable": "unreachable"}[failure]
+    app = broken_worker([], status=500 if failure == "status" else None)
     with serve() as (good, _), serve_app(app) as bad:
         with gateway(bad, good.base_url, policy="prefix") as (client, gw):
             broken = gw.registry.workers[0]
             if failure == "unreachable":
-                broken.url = f"http://127.0.0.1:{free_port()}"
+                broken.url = f"http://127.0.0.1:{free_ports(1)[0]}"
             for _ in range(3):
                 r = client.post(CHAT, json=body("long prompt " * 100, max_tokens=2))
                 assert r.status_code == 200
                 assert r.headers["x-worker"] == str(good.base_url).rstrip("/")
-    assert len(calls) == (failure != "unreachable")
+            assert attempts(client, broken, outcome) == 1
 
 
 def test_prefix_policy_leaves_a_worker_that_failed_during_an_answer():
@@ -446,6 +447,7 @@ def test_a_full_worker_keeps_its_conversations():
             assert client.post(CHAT, json=prompt).headers["x-worker"] == first.url
             busy.max_num_queued_reqs = 0
             assert client.post(CHAT, json=prompt).headers["x-worker"] != first.url
+            assert busy.rejections == 1
             assert gw.policy._sent[first]
 
 
@@ -494,7 +496,7 @@ def test_no_unread_tokens_are_left_behind(failure):
                 choose = gw.policy.choose
                 gw.policy.choose = lambda *args: routes.append(choose(*args)) or routes[-1]
                 if failure == "unreachable":
-                    worker.url = f"http://127.0.0.1:{free_port()}"
+                    worker.url = f"http://127.0.0.1:{free_ports(1)[0]}"
                 if failure == "client leaves":
                     hang(sim)
                     with pytest.raises(httpx.ReadTimeout):
@@ -504,3 +506,70 @@ def test_no_unread_tokens_are_left_behind(failure):
                 assert routes[0].new_tokens > 900
                 wait_until(lambda: worker.in_flight == 0)
                 assert worker.unread_tokens == 0
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_a_worker_that_keeps_failing_is_paused_until_it_works_again(policy):
+    with serve() as (a, sim), serve() as (b, _), serve() as (c, _):
+        sim.broken = True
+        with gateway(a.base_url, b.base_url, c.base_url, policy=policy) as (client, gw):
+            broken, now = gw.registry.workers[0], [1000.0]
+            gw.pausing._clock = lambda: now[0]
+
+            def ask(n: int) -> None:
+                for i in range(n):
+                    assert client.post(CHAT, json=body(f"{i}", max_tokens=1)).status_code == 200
+
+            ask(30)
+            assert attempts(client, broken, "500") == 3
+            assert broken.healthy
+            assert client.get("/workers").json()[0]["paused"] is True
+            assert metric(client, "gateway:worker_paused") == 1
+
+            now[0] += 5
+            ask(10)
+            assert attempts(client, broken, "500") == 4  # the trial
+            sim.broken = False
+            now[0] += 10
+            ask(10)
+            assert attempts(client, broken, "200") > 1
+            assert metric(client, "gateway:worker_paused") == 0
+
+
+def pause(gw: Gateway, worker: Worker) -> None:
+    for _ in range(3):
+        gw.pausing.closed(worker, gw.pausing.opened(worker), "500")
+    assert worker.paused
+
+
+def test_a_paused_worker_is_the_last_resort():
+    with serve() as (a, _), serve_app(broken_worker([], status=500)) as bad:
+        with gateway(a.base_url, bad) as (client, gw):
+            paused, failing = gw.registry.workers
+            pause(gw, paused)
+            r = client.post(CHAT, json=body(max_tokens=1))
+            assert attempts(client, failing, "500") == 1
+            assert r.status_code == 200
+            assert r.headers["x-worker"] == paused.url
+            assert not paused.paused
+
+
+def test_a_paused_worker_is_not_used_because_the_others_are_full():
+    with serve() as (a, sim), serve(max_num_queued_reqs=0) as (b, full):
+        sim.broken = True
+        with gateway(a.base_url, b.base_url) as (client, gw):
+            pause(gw, gw.registry.workers[0])
+            r = client.post(CHAT, json=body(max_tokens=1))
+            assert full.rejections == 1
+            assert r.status_code == 503
+            assert r.headers["retry-after"] == "1"
+            assert attempts(client, gw.registry.workers[0], "500") == 0
+
+
+def test_a_restarted_worker_is_no_longer_paused():
+    with serve() as (a, _), serve() as (b, _), gateway(a.base_url, b.base_url) as (_, gw):
+        worker = gw.registry.workers[0]
+        pause(gw, worker)
+        gw.registry.mark_down(worker, "test")
+        wait_until(lambda: worker.healthy, 5)
+        assert not worker.paused and worker.failures == 0

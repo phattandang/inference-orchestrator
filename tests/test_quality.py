@@ -32,6 +32,32 @@ def test_project_has_no_known_bad_patterns():
         ),
         ("vague_errors", "tests/a.py", "pytest.raises(httpx.HTTPError)", "pytest.raises(CUT_OFF)"),
         ("dropped_iterators", "tests/a.py", "next(r.iter_lines())", "x = r.iter_lines(); next(x)"),
+        ("copied_code", "tests/a.py", "s.bind(('127.0.0.1', 0))", "s.bind(('127.0.0.1', 8000))"),
+        ("copied_code", "tests/a.py", "web.AppRunner(app)", "web.AppRunner(app, **RUN_OPTIONS)"),
+        (
+            "copied_code",
+            "src/gateway/a.py",
+            "web.run_app(app, handler_cancellation=True, **RUN_OPTIONS)",
+            "web.run_app(app, port=1, **RUN_OPTIONS)",
+        ),
+        (
+            "hidden_messages",
+            "benchmarks/a.py",
+            "subprocess.Popen(c, stderr=subprocess.DEVNULL)",
+            "subprocess.Popen(c, stderr=log)",
+        ),
+        (
+            "setup_in_raises",
+            "tests/a.py",
+            "with pytest.raises(E): x = start(); x.fail()",
+            "x = start()\nwith pytest.raises(E): x.fail()",
+        ),
+        (
+            "setup_in_raises",
+            "tests/a.py",
+            "with pytest.raises(E): next(lines)",
+            "next(lines)\nwith pytest.raises(E):\n    for x in lines: pass",
+        ),
     ],
 )
 def test_check_catches_the_bad_and_allows_the_good(name, path, bad, good):

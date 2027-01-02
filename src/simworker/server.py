@@ -63,6 +63,7 @@ class Worker:
         self.engine = Engine(config)
         self.max_num_queued_reqs = max_num_queued_reqs
         self.rejections = 0
+        self.broken = False  # fail every request, but pass health checks
         # How far the simulation is behind real time. If this grows, the
         # computer is overloaded and measured latencies cannot be trusted.
         self.lag_s = 0.0
@@ -245,6 +246,8 @@ def create_app(worker: Worker, startup_delay_s: float = 0.0) -> FastAPI:
                 f"the prompt uses {len(prompt)}.",
                 "BadRequestError",
             )
+        if worker.broken:
+            return error(500, "This worker is broken on purpose.", "InternalServerError")
         if worker.is_full:
             worker.rejections += 1
             return error(503, "Request queue is full.", "ServiceUnavailableError")
@@ -328,6 +331,7 @@ def main() -> None:
     p.add_argument("--num-blocks", type=int, default=d.num_blocks, help="KV-cache size")
     p.add_argument("--max-model-len", type=int, default=d.max_model_len)
     p.add_argument("--no-prefix-caching", action="store_true")
+    p.add_argument("--broken", action="store_true", help="look healthy but fail every request")
     a = p.parse_args()
     config = EngineConfig(
         max_num_seqs=a.max_num_seqs,
@@ -335,5 +339,6 @@ def main() -> None:
         max_model_len=a.max_model_len,
         enable_prefix_caching=not a.no_prefix_caching,
     )
-    app = create_app(Worker(a.model, config, a.max_num_queued_reqs), a.startup_delay)
-    uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
+    worker = Worker(a.model, config, a.max_num_queued_reqs)
+    worker.broken = a.broken
+    uvicorn.run(create_app(worker, a.startup_delay), host=a.host, port=a.port, log_level="warning")

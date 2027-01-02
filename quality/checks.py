@@ -87,7 +87,73 @@ def vague_errors(tree: ast.AST, path: str) -> Iterator[Problem]:
             )
 
 
-CHECKS = (hidden_limits, endless_waits, dropped_iterators, vague_errors)
+def copied_code(tree: ast.AST, path: str) -> Iterator[Problem]:
+    for call in _calls(tree):
+        name, given = _name(call.func), {k.arg for k in call.keywords}
+        address = call.args[0] if call.args else None
+        if (
+            name.endswith(".bind")
+            and isinstance(address, ast.Tuple)
+            and isinstance(address.elts[-1], ast.Constant)
+            and address.elts[-1].value == 0
+            and path != "src/loadgen/fleet.py"
+        ):
+            yield (
+                call.lineno,
+                "Picking free ports one at a time can return the same port twice. Use "
+                "free_ports from loadgen.fleet, which picks them together.",
+            )
+        unpacked = {_name(k.value) for k in call.keywords if k.arg is None}
+        if name.endswith(("web.run_app", "web.AppRunner")) and (
+            "handler_cancellation" in given or not any("RUN_OPTIONS" in n for n in unpacked)
+        ):
+            yield (
+                call.lineno,
+                "With its own copy of these settings, a test cannot notice when the real "
+                "gateway loses one. Pass **RUN_OPTIONS from gateway.server.",
+            )
+
+
+def hidden_messages(tree: ast.AST, path: str) -> Iterator[Problem]:
+    for call in _calls(tree):
+        for k in call.keywords:
+            if k.arg == "stderr" and _name(k.value).endswith("DEVNULL"):
+                yield (
+                    call.lineno,
+                    "This throws away the program's error messages, so nobody can tell why it "
+                    "failed. Start it with Program from loadgen.fleet, which keeps them.",
+                )
+
+
+def setup_in_raises(tree: ast.AST, path: str) -> Iterator[Problem]:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.With) or not any(
+            isinstance(i.context_expr, ast.Call) and _name(i.context_expr.func) == "pytest.raises"
+            for i in node.items
+        ):
+            continue
+        inner = [n for statement in node.body for n in ast.walk(statement)]
+        if (
+            len(node.body) > 1
+            or any(isinstance(n, ast.Assert) for n in inner)
+            or any(isinstance(n, ast.Call) and _name(n.func) == "next" for n in inner)
+        ):
+            yield (
+                node.lineno,
+                "If a setup step fails with the expected error, this test passes without "
+                "testing anything. Keep only the step that should fail inside pytest.raises.",
+            )
+
+
+CHECKS = (
+    hidden_limits,
+    endless_waits,
+    dropped_iterators,
+    vague_errors,
+    copied_code,
+    hidden_messages,
+    setup_in_raises,
+)
 
 
 def check(source: str, path: str) -> list[str]:

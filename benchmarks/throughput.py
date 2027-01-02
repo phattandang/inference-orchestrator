@@ -12,6 +12,7 @@ import statistics
 import time
 
 import common
+from loadgen.fleet import free_ports
 
 WORKERS = 20
 STREAMS = 100
@@ -20,10 +21,9 @@ ROUNDS = 5
 
 
 async def main() -> None:
-    ports = [common.free_port() for _ in range(WORKERS)]
-    gateway_port = common.free_port()
-    processes = [common.start_worker(p) for p in ports]
-    processes.append(common.start_gateway(gateway_port, ports))
+    gateway_port, *ports = free_ports(WORKERS + 1)
+    programs = [common.start_worker(p) for p in ports]
+    programs.append(common.start_gateway(gateway_port, ports))
     gateway = common.url(gateway_port)
     targets = {"direct": [common.url(p) for p in ports], "gateway": [gateway]}
     speeds: dict[str, list[float]] = {name: [] for name in targets}
@@ -32,7 +32,7 @@ async def main() -> None:
 
     try:
         async with common.session() as http:
-            await common.wait_healthy(http, gateway, WORKERS)
+            await common.wait_healthy(http, gateway, WORKERS, programs)
             await asyncio.sleep(1)
             for round_ in range(ROUNDS):
                 # Swap the order every round so neither side always goes first.
@@ -53,7 +53,8 @@ async def main() -> None:
                     await asyncio.sleep(0.3)
             lag = await common.max_lag(http, ports)
     finally:
-        common.stop(processes)
+        for program in programs:
+            program.kill()
 
     print(f"{STREAMS} streams, {WORKERS} workers, median of {ROUNDS} rounds")
     for name in targets:

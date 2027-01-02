@@ -15,6 +15,7 @@ import time
 from collections import Counter
 
 import common
+from loadgen.fleet import free_ports
 
 WORKERS = 4
 CLIENTS = 64
@@ -25,10 +26,9 @@ WORKER_ARGS = ("--max-num-seqs", "8")
 
 
 async def main(stream: bool) -> None:
-    ports = [common.free_port() for _ in range(WORKERS)]
+    gateway_port, *ports = free_ports(WORKERS + 1)
     workers = [common.start_worker(p, *WORKER_ARGS) for p in ports]
-    gateway_port = common.free_port()
-    gateway_process = common.start_gateway(gateway_port, ports)
+    gateway_program = common.start_gateway(gateway_port, ports)
     gateway = common.url(gateway_port)
 
     outcomes: Counter[str] = Counter()
@@ -46,26 +46,28 @@ async def main(stream: bool) -> None:
 
     try:
         async with common.session() as http:
-            await common.wait_healthy(http, gateway, WORKERS)
-            clients = [asyncio.create_task(client()) for _ in range(CLIENTS)]
-            await asyncio.sleep(2)
-            recovered_at = 0.0
-            for crash in range(CRASHES):
-                while min(started.values()) < recovered_at:
-                    await asyncio.sleep(0.02)
-                i = crash % WORKERS
-                workers[i].kill()
-                workers[i].wait()
-                await asyncio.sleep(1)
-                workers[i] = common.start_worker(ports[i], *WORKER_ARGS)
-                await common.wait_healthy(http, gateway, WORKERS)
-                recovered_at = time.perf_counter()
-            running = False
-            await asyncio.gather(*clients)
+            await common.wait_healthy(http, gateway, WORKERS, [*workers, gateway_program])
+            # If one client fails, the group stops everything and shows why.
+            async with asyncio.TaskGroup() as clients:
+                for _ in range(CLIENTS):
+                    clients.create_task(client())
+                await asyncio.sleep(2)
+                recovered_at = 0.0
+                for crash in range(CRASHES):
+                    while min(started.values()) < recovered_at:
+                        await asyncio.sleep(0.02)
+                    i = crash % WORKERS
+                    workers[i].kill()
+                    await asyncio.sleep(1)
+                    workers[i] = common.start_worker(ports[i], *WORKER_ARGS)
+                    await common.wait_healthy(http, gateway, WORKERS, [*workers, gateway_program])
+                    recovered_at = time.perf_counter()
+                running = False
             attempts = await common.read_metric(http, gateway, "gateway:requests_total")
             lag = await common.max_lag(http, ports)
     finally:
-        common.stop([*workers, gateway_process])
+        for program in (*workers, gateway_program):
+            program.kill()
 
     total = sum(outcomes.values())
     # With one crash per request at most, each failed attempt is a different request.

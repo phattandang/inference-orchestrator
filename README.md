@@ -1,7 +1,8 @@
 # Inference orchestrator
 
 An orchestration layer for vLLM, in progress. Today it is a streaming gateway
-with health checks, failover, and routing that weighs warm caches against load.
+with health checks, failover, pausing of workers that keep failing, and routing that
+weighs warm caches against load.
 Autoscaling and fairness between requests are planned but not built yet.
 
 It is developed against a simulated vLLM worker, so it needs no GPU and costs
@@ -14,7 +15,7 @@ nothing to run. It has not been run against real vLLM yet.
 - [x] Phase 1.3: load generator and round-robin baseline (`src/loadgen`)
 - [x] Phase 2.1: prefix matching (`src/gateway/routing.py`)
 - [x] Phase 2.2: load balancing
-- [ ] Phase 2.3: pausing workers that keep failing
+- [x] Phase 2.3: pausing workers that keep failing (`src/gateway/pausing.py`)
 
 ## Run it
 
@@ -47,6 +48,7 @@ including a worker's cold-start delay and KV-cache size.
 | Worker fails or answers with an error before any output | Tries one other worker, then returns the error |
 | Worker hangs with its connections open | Gives up on it after 5 failed health checks, then as above |
 | Worker fails during the answer | Cuts the connection, so the client knows it is incomplete |
+| Worker looks healthy but keeps failing requests | Pauses it after 3 failures in a row, see below |
 | Client disconnects | Stops the work on the worker |
 | No healthy worker for the model | Returns 503 with `Retry-After` |
 
@@ -57,21 +59,52 @@ the gateway's warnings, so one request can be followed through all the logs.
 Workers are checked every second. There is no authentication, rate limiting or
 queueing yet, so keep it on `127.0.0.1`.
 
+### Pausing
+
+A worker can pass its health checks and still fail every request. It fails quickly, so
+it looks idle and would attract even more requests. The gateway therefore pauses it:
+
+- **When:** after 3 failed requests in a row. Server errors, dropped connections and
+  interrupted answers count. A full worker (503), a mistake in the request (4xx) and a
+  client that leaves do not.
+- **How long:** 5 seconds. Then it gets one request at a time. The first complete answer
+  ends the pause; a failure extends it by 10 seconds, and that request goes to another
+  worker.
+- **How many:** at most half of the healthy workers that serve the same model. If more
+  than that fail at once, the requests may be to blame.
+
+A paused worker is still used if nothing else is left. Each pause is logged with its
+cause, and `/workers` and the `gateway:worker_paused` metric show it.
+
+Requests that failed for the user when 2 of 8 workers looked healthy but failed
+everything (`balanced`, 20 seconds of traffic, seeds 1 and 2 together):
+
+| Scenario | Without pausing | With pausing |
+|---|---|---|
+| `documents` | 329 of 482 (68%) | 2 of 482 (0.4%) |
+| `chat` | 36 of 306 (12%) | 4 of 358 (1.1%) |
+| `agents` | 17 of 518 (3.3%) | 5 of 528 (0.9%) |
+
+The remaining failures are requests that met both broken workers. `agents` suffers less
+without pausing because a worker that failed is taken to have lost its cache, which
+makes long shared prompts avoid it. To repeat the right-hand column:
+
+```
+uv run python -m loadgen --scenario documents chat agents --broken 2 --duration 20 --warmup 0 --seeds 1 2
+```
+
 ## Routing
 
 Choose a policy with `--policy` when you start the gateway:
 
-- **`round-robin`** (default): workers take turns.
-- **`balanced`**: the worker with the least to do before it can answer. That is the
+- **`round-robin`**: workers take turns.
+- **`balanced`** (default): the worker with the least to do before it can answer. That is the
   part of the prompt it does not have cached, plus the prompts it still has to read
   for other requests, plus 150 tokens for each open request. So a warm cache is used
   until waiting for it costs more than it saves, and a popular prompt spreads to more
   workers.
 - **`prefix`**: only the warm cache counts. One popular prompt overloads one worker,
   so this is only useful for comparison.
-
-`balanced` is not the default yet: a worker that fails every request quickly looks
-idle, so it would attract traffic. Phase 2.3 fixes that.
 
 The gateway cannot see the workers' caches. It remembers what it sent to each
 worker, as hashes of 256-character chunks, and forgets the oldest first. When a
@@ -187,21 +220,20 @@ uv run python benchmarks/throughput.py
 
 Measured on the development laptop (8 logical CPUs, no GPU) with simulated workers:
 
-**Crashes.** One of four workers was killed 16 times under load, 8 times for each
-kind of answer.
+**Crashes.** One of four workers was killed 32 times under load: 24 times with streaming
+answers and 8 times with full ones.
 
 | Answers | Requests hit by a crash | Recovered on another worker |
 |---|---|---|
-| Streaming | 254 | 209 (82%) |
-| Full (not streamed) | 265 | 265 (100%) |
-| Total | 519 | 474 (91%) |
+| Streaming | 547 | 416 (76%) |
+| Full (not streamed) | 191 | 191 (100%) |
 
-The 45 that were lost had already started streaming, so they were cut off. The
+The 131 that were lost had already started streaming, so they were cut off. The
 share depends on the traffic: longer streams mean more of them. Crashes were
 spaced so that no request met two; a request that does gets a 502.
 
-**Throughput.** With 100 streams across 20 workers, the gateway relayed 8,603
-tokens per second, against 8,725 when calling the workers directly (median of 5
+**Throughput.** With 100 streams across 20 workers, the gateway relayed 8,565
+tokens per second, against 8,653 when calling the workers directly (median of 5
 rounds). The simulated workers' speed caps both numbers.
 
 ## Known limits
@@ -213,9 +245,13 @@ rounds). The simulated workers' speed caps both numbers.
   ones: the size of a worker's cache (`CHUNKS_PER_WORKER`, about 65,000 tokens) and the
   weight of an open request (`OPEN_REQUEST_TOKENS`).
 - `balanced` is wrong if anything else sends requests to the same workers.
-- A worker that passes health checks but fails every request, or never answers,
-  stays in rotation. With `balanced` this is worse, because a worker that fails fast
-  always looks idle.
+- A worker that passes health checks but never answers, or is only very slow, stays in
+  rotation.
+- A worker that crashes and restarts within a few seconds can be paused without the health
+  checks noticing the restart, so it sits out the pause. In the crash benchmark this costs
+  about 10% of the throughput.
+- A repaired worker may wait longer than its pause, because its cache is taken to be
+  empty and other workers look cheaper until they are busy.
 - When vLLM hits an error while streaming, it can report it inside a normal (200)
   answer. The gateway does not look for that yet and would count it as a success.
 

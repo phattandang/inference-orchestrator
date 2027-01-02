@@ -214,3 +214,4 @@ POLICIES: dict[str, Callable[[], Policy]] = {
     "prefix": partial(CacheAware, no_load),
     "balanced": partial(CacheAware, own_work),
 }
+DEFAULT_POLICY = "balanced"
