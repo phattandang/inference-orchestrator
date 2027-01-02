@@ -11,7 +11,7 @@ from prometheus_client import CollectorRegistry, Counter, generate_latest
 from prometheus_client.core import GaugeMetricFamily
 
 from gateway.registry import Registry, Worker, describe
-from gateway.routing import POLICIES, Policy
+from gateway.routing import POLICIES, Policy, Route
 
 log = logging.getLogger("gateway")
 
@@ -93,9 +93,9 @@ class Gateway:
                 if tried or self.registry.might_serve(model):
                     return error(503, f"No worker is available for `{model}`.", retry_after=1)
                 return error(404, f"The model `{model}` does not exist.")
-            worker = self.policy.choose(body, workers)
-            tried.add(worker)
-            outcome, response = await self._attempt(http, worker, raw, request_id)
+            route = self.policy.choose(body, workers)
+            tried.add(route.worker)
+            outcome, response = await self._attempt(http, route, raw, request_id)
             if response is not None and response.status < 500:
                 return response
             failure = response or failure
@@ -105,12 +105,13 @@ class Gateway:
         return failure or error(502, "Workers failed while handling this request.")
 
     async def _attempt(
-        self, http: web.Request, worker: Worker, raw: bytes, request_id: str
+        self, http: web.Request, route: Route, raw: bytes, request_id: str
     ) -> tuple[str, web.StreamResponse | None]:
         """Send the request to one worker. Returns the outcome and any response."""
+        worker = route.worker
         outcome = "cancelled"
         upstream = None
-        worker.in_flight += 1
+        route.opened()
         try:
             # Wait for the first piece of output before answering the client.
             # Until then, another worker can still take over.
@@ -124,6 +125,7 @@ class Gateway:
                     )
                 )
                 chunk = await worker.until_lost(upstream.content.readany())
+                route.prompt_read()
                 if upstream.status >= 500:
                     chunk += await worker.until_lost(upstream.content.read())
             except CONNECT_ERRORS as e:
@@ -152,10 +154,10 @@ class Gateway:
                 log.warning("worker %s failed during its answer to %s", worker.url, request_id)
             return outcome, response
         finally:
-            worker.in_flight -= 1
-            if outcome in ("unreachable", "dropped", "interrupted") or (
-                outcome.startswith("5") and outcome != "503"
-            ):
+            route.closed()
+            if outcome == "503":
+                self.policy.refused(route)
+            elif outcome in ("unreachable", "dropped", "interrupted") or outcome.startswith("5"):
                 self.policy.forget(worker)
             self.requests.labels(worker.url, outcome).inc()
             if upstream is not None:
@@ -199,7 +201,7 @@ class Gateway:
         return web.Response(status=200 if ok else 503)
 
     async def list_workers(self, _: web.Request) -> web.Response:
-        fields = ("url", "healthy", "models", "in_flight")
+        fields = ("url", "healthy", "models", "in_flight", "unread_tokens")
         return web.json_response(
             [{f: getattr(w, f) for f in fields} for w in self.registry.workers]
         )
@@ -211,11 +213,16 @@ class Gateway:
         """Prometheus hook, called on each scrape."""
         healthy = GaugeMetricFamily("gateway:worker_healthy", "1 if healthy.", labels=["worker"])
         in_flight = GaugeMetricFamily("gateway:in_flight", "Open requests.", labels=["worker"])
+        unread = GaugeMetricFamily(
+            "gateway:unread_tokens", "Estimated prompt tokens still to read.", labels=["worker"]
+        )
         for w in self.registry.workers:
             healthy.add_metric([w.url], w.healthy)
             in_flight.add_metric([w.url], w.in_flight)
+            unread.add_metric([w.url], w.unread_tokens)
         yield healthy
         yield in_flight
+        yield unread
 
 
 def error(status: int, message: str, retry_after: int | None = None) -> web.Response:

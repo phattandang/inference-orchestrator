@@ -1,0 +1,93 @@
+{
+  "settings": {
+    "policy": "prefix",
+    "workers": 8,
+    "duration": 40.0,
+    "warmup": 10.0,
+    "seeds": [
+      1,
+      2,
+      3
+    ]
+  },
+  "scenarios": {
+    "same-prompt": {
+      "description": "agents that all share one set of instructions, so every request wants the same worker",
+      "sessions_per_s": 4.0,
+      "turns": [
+        4,
+        10
+      ],
+      "tenants": 1,
+      "system_tokens": 3000,
+      "user_tokens": [
+        100,
+        600
+      ],
+      "output_tokens": [
+        20,
+        120
+      ],
+      "think_s": 0.3,
+      "also": null
+    }
+  },
+  "results": {
+    "same-prompt": [
+      {
+        "requests": 373,
+        "failed": 0,
+        "ttft_p50_s": 6.072360899999694,
+        "ttft_p95_s": 13.921541299998353,
+        "ttft_p99_s": 14.490613800000574,
+        "latency_p50_s": 13.156102299999475,
+        "latency_p95_s": 20.242552200001228,
+        "s_per_output_token": 0.09051547167998773,
+        "output_tokens_per_s": 879.9,
+        "cache_hit_rate": 0.770924770924771,
+        "best_cache_hit_rate": 0.9081654598895978,
+        "busiest_worker_share": 8.0,
+        "peak_in_flight": 166,
+        "warnings": [
+          "166 requests at once; the gateway may be the limit"
+        ]
+      },
+      {
+        "requests": 345,
+        "failed": 0,
+        "ttft_p50_s": 5.3407131999993,
+        "ttft_p95_s": 11.90332750000016,
+        "ttft_p99_s": 12.461485900001207,
+        "latency_p50_s": 12.304535700000997,
+        "latency_p95_s": 17.935774100000344,
+        "s_per_output_token": 0.08701729029249211,
+        "output_tokens_per_s": 801.2666666666667,
+        "cache_hit_rate": 0.7678901782263868,
+        "best_cache_hit_rate": 0.9092176404060173,
+        "busiest_worker_share": 8.0,
+        "peak_in_flight": 147,
+        "warnings": [
+          "147 requests at once; the gateway may be the limit"
+        ]
+      },
+      {
+        "requests": 378,
+        "failed": 0,
+        "ttft_p50_s": 7.4931403000009595,
+        "ttft_p95_s": 14.495347000000038,
+        "ttft_p99_s": 15.3428473999993,
+        "latency_p50_s": 14.730075400000715,
+        "latency_p95_s": 20.940830100000312,
+        "s_per_output_token": 0.09301721517133218,
+        "output_tokens_per_s": 884.2,
+        "cache_hit_rate": 0.7652316980130693,
+        "best_cache_hit_rate": 0.911607788503002,
+        "busiest_worker_share": 8.0,
+        "peak_in_flight": 181,
+        "warnings": [
+          "181 requests at once; the gateway may be the limit"
+        ]
+      }
+    ]
+  }
+}

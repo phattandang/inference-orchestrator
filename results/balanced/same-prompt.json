@@ -1,0 +1,87 @@
+{
+  "settings": {
+    "policy": "balanced",
+    "workers": 8,
+    "duration": 40.0,
+    "warmup": 10.0,
+    "seeds": [
+      1,
+      2,
+      3
+    ]
+  },
+  "scenarios": {
+    "same-prompt": {
+      "description": "agents that all share one set of instructions, so every request wants the same worker",
+      "sessions_per_s": 4.0,
+      "turns": [
+        4,
+        10
+      ],
+      "tenants": 1,
+      "system_tokens": 3000,
+      "user_tokens": [
+        100,
+        600
+      ],
+      "output_tokens": [
+        20,
+        120
+      ],
+      "think_s": 0.3,
+      "also": null
+    }
+  },
+  "results": {
+    "same-prompt": [
+      {
+        "requests": 980,
+        "failed": 0,
+        "ttft_p50_s": 0.08298240000112855,
+        "ttft_p95_s": 0.1552001999989443,
+        "ttft_p99_s": 0.26358559999971476,
+        "latency_p50_s": 1.1533724000000802,
+        "latency_p95_s": 2.0280879000001732,
+        "s_per_output_token": 0.015350160593498068,
+        "output_tokens_per_s": 2324.1666666666665,
+        "cache_hit_rate": 0.9084509930376338,
+        "best_cache_hit_rate": 0.9237981604393526,
+        "busiest_worker_share": 1.6081632653061224,
+        "peak_in_flight": 63,
+        "warnings": []
+      },
+      {
+        "requests": 838,
+        "failed": 0,
+        "ttft_p50_s": 0.08432899999934307,
+        "ttft_p95_s": 0.17210030000023835,
+        "ttft_p99_s": 0.22657670000080543,
+        "latency_p50_s": 1.2277493999990838,
+        "latency_p95_s": 2.0059932000003755,
+        "s_per_output_token": 0.016087785656044507,
+        "output_tokens_per_s": 1982.0666666666666,
+        "cache_hit_rate": 0.9084046038209057,
+        "best_cache_hit_rate": 0.9232863783610077,
+        "busiest_worker_share": 2.023866348448687,
+        "peak_in_flight": 47,
+        "warnings": []
+      },
+      {
+        "requests": 998,
+        "failed": 0,
+        "ttft_p50_s": 0.08716569999887724,
+        "ttft_p95_s": 0.17542990000038117,
+        "ttft_p99_s": 0.22157530000004044,
+        "latency_p50_s": 1.3161562000004778,
+        "latency_p95_s": 2.2702736999999615,
+        "s_per_output_token": 0.017578302553831165,
+        "output_tokens_per_s": 2363.1,
+        "cache_hit_rate": 0.906600624799643,
+        "best_cache_hit_rate": 0.9222763491754196,
+        "busiest_worker_share": 1.8517034068136273,
+        "peak_in_flight": 61,
+        "warnings": []
+      }
+    ]
+  }
+}

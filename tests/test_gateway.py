@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections import Counter
 from contextlib import contextmanager
 
@@ -446,3 +447,60 @@ def test_a_full_worker_keeps_its_conversations():
             busy.max_num_queued_reqs = 0
             assert client.post(CHAT, json=prompt).headers["x-worker"] != first.url
             assert gw.policy._sent[first]
+
+
+def test_a_prompt_a_full_worker_refused_is_not_expected_in_its_cache():
+    prompt = body("long prompt " * 100, max_tokens=2)
+    with serve(max_num_queued_reqs=0) as (a, full), serve() as (b, _):
+        with gateway(a.base_url, b.base_url, policy="prefix") as (client, gw):
+            assert client.post(CHAT, json=prompt).headers["x-worker"] == gw.registry.workers[1].url
+            full.max_num_queued_reqs = None
+            later = [client.post(CHAT, json=prompt).headers["x-worker"] for _ in range(4)]
+            assert full.rejections == 1
+            assert set(later) == {gw.registry.workers[1].url}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_unread_tokens_are_counted_until_the_first_output(stream):
+    prompt = body("x" * 40_000, max_tokens=60, ignore_eos=True, stream=stream)
+    with serve() as (a, _), gateway(a.base_url, policy="balanced") as (client, gw):
+        (worker,) = gw.registry.workers
+        assert worker.unread_tokens == 0
+        seen = []
+        thread = threading.Thread(target=client.post, args=(CHAT,), kwargs={"json": prompt})
+        thread.start()
+        wait_until(lambda: worker.in_flight == 1)
+        while thread.is_alive():
+            seen.append((worker.in_flight, round(worker.unread_tokens, -3)))
+            time.sleep(0.005)
+        assert (1, 10_000) in seen
+        # A full answer arrives all at once, so nothing shows when reading ends.
+        # The request is then still open for a moment, which a sample can catch.
+        read_but_open = seen.count((1, 0)) / len(seen)
+        assert read_but_open > 0.2 if stream else read_but_open < 0.1
+        wait_until(lambda: worker.in_flight == worker.unread_tokens == 0)
+
+
+@pytest.mark.parametrize("failure", ["cut", "status", "full", "unreachable", "client leaves"])
+def test_no_unread_tokens_are_left_behind(failure):
+    """Or the worker would look busy forever."""
+    with serve(max_num_queued_reqs=0 if failure == "full" else None) as (a, sim):
+        status = 500 if failure == "status" else None
+        with serve_app(broken_worker([], status=status)) as bad:
+            url = bad if failure in ("cut", "status", "unreachable") else a.base_url
+            with gateway(url, policy="balanced") as (client, gw):
+                (worker,) = gw.registry.workers
+                routes = []
+                choose = gw.policy.choose
+                gw.policy.choose = lambda *args: routes.append(choose(*args)) or routes[-1]
+                if failure == "unreachable":
+                    worker.url = f"http://127.0.0.1:{free_port()}"
+                if failure == "client leaves":
+                    hang(sim)
+                    with pytest.raises(httpx.ReadTimeout):
+                        client.post(CHAT, json=body("x" * 4000), timeout=0.3)
+                else:
+                    assert client.post(CHAT, json=body("x" * 4000)).status_code >= 500
+                assert routes[0].new_tokens > 900
+                wait_until(lambda: worker.in_flight == 0)
+                assert worker.unread_tokens == 0

@@ -24,6 +24,7 @@ class Worker:
     healthy: bool = False
     models: tuple[str, ...] = ()  # kept while down; empty if never reached
     in_flight: int = 0  # requests this gateway currently has open
+    unread_tokens: int = 0  # estimated prompt tokens it still has to read for them
     failed_checks: int = 0
     _waits: set[asyncio.Timeout] = field(default_factory=set, repr=False)
 

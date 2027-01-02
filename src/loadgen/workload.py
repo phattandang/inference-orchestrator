@@ -18,6 +18,7 @@ class Scenario:
     user_tokens: tuple[int, int]
     output_tokens: tuple[int, int]
     think_s: float  # average pause between an answer and the next request
+    also: "Scenario | None" = None  # sent at the same time
 
 
 SCENARIOS = {
@@ -50,6 +51,36 @@ SCENARIOS = {
         user_tokens=(1500, 3500),
         output_tokens=(80, 200),
         think_s=0.0,
+    ),
+    "same-prompt": Scenario(
+        "agents that all share one set of instructions, so every request wants the same worker",
+        sessions_per_s=4.0,
+        turns=(4, 10),
+        tenants=1,
+        system_tokens=3000,
+        user_tokens=(100, 600),
+        output_tokens=(20, 120),
+        think_s=0.3,
+    ),
+    "mixed": Scenario(
+        "short chats next to very long documents, so counting requests says little about load",
+        sessions_per_s=2.0,
+        turns=(2, 6),
+        tenants=10,
+        system_tokens=500,
+        user_tokens=(20, 150),
+        output_tokens=(80, 250),
+        think_s=1.0,
+        also=Scenario(
+            "the documents",
+            sessions_per_s=4.0,
+            turns=(1, 1),
+            tenants=0,
+            system_tokens=0,
+            user_tokens=(6000, 12000),
+            output_tokens=(80, 200),
+            think_s=0.0,
+        ),
     ),
 }
 
@@ -88,6 +119,9 @@ def make_sessions(scenario: Scenario, duration_s: float, seed: int) -> list[Sess
         system = rng.choices(systems, popularity)[0] if systems else None
         sessions.append(Session(now, system, turns))
         now += rng.expovariate(scenario.sessions_per_s)
+    if scenario.also is not None:
+        sessions += make_sessions(scenario.also, duration_s, seed + 1000)
+        sessions.sort(key=lambda s: s.start_s)
     return sessions
 
 

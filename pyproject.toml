@@ -6,7 +6,11 @@ requires-python = ">=3.12"
 dependencies = ["aiohttp", "fastapi", "uvicorn", "prometheus-client"]
 
 [dependency-groups]
-dev = ["pytest", "httpx"]
+dev = [
+    "pytest",
+    "httpx",
+    "numba",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -17,4 +21,4 @@ packages = ["src/simworker", "src/gateway", "src/loadgen"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["quality"]
+pythonpath = ["benchmarks", "quality"]

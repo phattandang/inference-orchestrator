@@ -20,7 +20,7 @@ def test_same_seed_gives_same_traffic(name):
     assert make_sessions(scenario, 20, 1) != make_sessions(scenario, 20, 2)
 
 
-@pytest.mark.parametrize("name", SCENARIOS)
+@pytest.mark.parametrize("name", [n for n, s in SCENARIOS.items() if s.also is None])
 def test_traffic_matches_the_scenario(name):
     scenario = SCENARIOS[name]
     sessions = make_sessions(scenario, 300, 1)
@@ -31,6 +31,15 @@ def test_traffic_matches_the_scenario(name):
         assert scenario.turns[0] <= len(s.turns) <= scenario.turns[1]
         for t in s.turns:
             assert scenario.user_tokens[0] <= len(t.text) / 4 <= scenario.user_tokens[1]
+
+
+def test_mixed_traffic_contains_both_kinds_in_order():
+    mixed = SCENARIOS["mixed"]
+    sessions = make_sessions(mixed, 300, 1)
+    documents = [s for s in sessions if s.system is None]
+    assert len(documents) == pytest.approx(300 * mixed.also.sessions_per_s, rel=0.2)
+    assert len(sessions) - len(documents) == pytest.approx(300 * mixed.sessions_per_s, rel=0.2)
+    assert sessions == sorted(sessions, key=lambda s: s.start_s)
 
 
 def test_measured_times_match_the_cost_formula():

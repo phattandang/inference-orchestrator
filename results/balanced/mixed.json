@@ -1,0 +1,106 @@
+{
+  "settings": {
+    "policy": "balanced",
+    "workers": 8,
+    "duration": 40.0,
+    "warmup": 10.0,
+    "seeds": [
+      1,
+      2,
+      3
+    ]
+  },
+  "scenarios": {
+    "mixed": {
+      "description": "short chats next to very long documents, so counting requests says little about load",
+      "sessions_per_s": 2.0,
+      "turns": [
+        2,
+        6
+      ],
+      "tenants": 10,
+      "system_tokens": 500,
+      "user_tokens": [
+        20,
+        150
+      ],
+      "output_tokens": [
+        80,
+        250
+      ],
+      "think_s": 1.0,
+      "also": {
+        "description": "the documents",
+        "sessions_per_s": 4.0,
+        "turns": [
+          1,
+          1
+        ],
+        "tenants": 0,
+        "system_tokens": 0,
+        "user_tokens": [
+          6000,
+          12000
+        ],
+        "output_tokens": [
+          80,
+          200
+        ],
+        "think_s": 0.0,
+        "also": null
+      }
+    }
+  },
+  "results": {
+    "mixed": [
+      {
+        "requests": 388,
+        "failed": 0,
+        "ttft_p50_s": 0.08228169999892998,
+        "ttft_p95_s": 1.206664000001183,
+        "ttft_p99_s": 1.2875409000007494,
+        "latency_p50_s": 3.094683300001634,
+        "latency_p95_s": 5.425291600000492,
+        "s_per_output_token": 0.018375554489906545,
+        "output_tokens_per_s": 2042.3,
+        "cache_hit_rate": 0.14262294583357413,
+        "best_cache_hit_rate": 0.18674931489766808,
+        "busiest_worker_share": 1.2164948453608246,
+        "peak_in_flight": 57,
+        "warnings": []
+      },
+      {
+        "requests": 323,
+        "failed": 0,
+        "ttft_p50_s": 0.11269799999899988,
+        "ttft_p95_s": 1.203877800000555,
+        "ttft_p99_s": 1.5540222999989055,
+        "latency_p50_s": 3.421806500000457,
+        "latency_p95_s": 6.072993400000996,
+        "s_per_output_token": 0.01963331581178889,
+        "output_tokens_per_s": 1701.0666666666666,
+        "cache_hit_rate": 0.09298842429614237,
+        "best_cache_hit_rate": 0.12814465946194736,
+        "busiest_worker_share": 1.238390092879257,
+        "peak_in_flight": 62,
+        "warnings": []
+      },
+      {
+        "requests": 334,
+        "failed": 0,
+        "ttft_p50_s": 0.06922990000020945,
+        "ttft_p95_s": 1.1942896000000474,
+        "ttft_p99_s": 1.274616299999252,
+        "latency_p50_s": 2.7607036999997945,
+        "latency_p95_s": 5.459717600000658,
+        "s_per_output_token": 0.01652714354114914,
+        "output_tokens_per_s": 1741.8333333333333,
+        "cache_hit_rate": 0.13580661825189377,
+        "best_cache_hit_rate": 0.17431381127521556,
+        "busiest_worker_share": 1.2455089820359282,
+        "peak_in_flight": 49,
+        "warnings": []
+      }
+    ]
+  }
+}

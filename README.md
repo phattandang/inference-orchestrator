@@ -1,8 +1,8 @@
 # Inference orchestrator
 
 An orchestration layer for vLLM, in progress. Today it is a streaming gateway
-with health checks, failover, and round-robin or prefix-aware routing. Load
-balancing, autoscaling and fairness between requests are planned but not built yet.
+with health checks, failover, and routing that weighs warm caches against load.
+Autoscaling and fairness between requests are planned but not built yet.
 
 It is developed against a simulated vLLM worker, so it needs no GPU and costs
 nothing to run. It has not been run against real vLLM yet.
@@ -13,7 +13,8 @@ nothing to run. It has not been run against real vLLM yet.
 - [x] Phase 1.2: gateway with round-robin routing (`src/gateway`)
 - [x] Phase 1.3: load generator and round-robin baseline (`src/loadgen`)
 - [x] Phase 2.1: prefix matching (`src/gateway/routing.py`)
-- [ ] Phase 2.2: load balancing
+- [x] Phase 2.2: load balancing
+- [ ] Phase 2.3: pausing workers that keep failing
 
 ## Run it
 
@@ -61,22 +62,30 @@ queueing yet, so keep it on `127.0.0.1`.
 Choose a policy with `--policy` when you start the gateway:
 
 - **`round-robin`** (default): workers take turns.
-- **`prefix`**: the worker that was sent the longest matching start of the prompt
-  gets it, because it can probably reuse that work from its cache. Requests that
-  match nothing take turns.
+- **`balanced`**: the worker with the least to do before it can answer. That is the
+  part of the prompt it does not have cached, plus the prompts it still has to read
+  for other requests, plus 150 tokens for each open request. So a warm cache is used
+  until waiting for it costs more than it saves, and a popular prompt spreads to more
+  workers.
+- **`prefix`**: only the warm cache counts. One popular prompt overloads one worker,
+  so this is only useful for comparison.
+
+`balanced` is not the default yet: a worker that fails every request quickly looks
+idle, so it would attract traffic. Phase 2.3 fixes that.
 
 The gateway cannot see the workers' caches. It remembers what it sent to each
 worker, as hashes of 256-character chunks, and forgets the oldest first. When a
 worker fails, everything remembered about it is dropped. A wrong guess costs
 speed, never a wrong answer.
 
-**`prefix` ignores load, so do not use it for real traffic yet.** If every request
-starts with the same text, they all go to one worker.
+Prompt lengths are estimates: 4 characters per token, and 1,000 tokens for each image,
+audio clip or video. A prompt counts as unread until the first output arrives. An
+answer that is not streamed arrives all at once, so its prompt counts until the end.
 
 ### Results
 
 ```
-uv run python -m loadgen --policy prefix --scenario agents
+uv run python -m loadgen --policy balanced --scenario agents
 ```
 
 This starts its own workers and gateway, sends traffic for 40 seconds, prints a
@@ -90,17 +99,64 @@ traffic, so routing policies can be compared fairly.
 |---|---|---|---|---|---|---|
 | `chat`: short instructions, growing conversations | round-robin | 70 ms | 157 ms | 1.96 s | 54% | 1.0x |
 | | prefix | 39 ms | 55 ms | 1.91 s | 90% | 2.4x |
+| | balanced | 39 ms | 79 ms | 1.85 s | 86% | 1.2x |
 | `agents`: long shared instructions, many quick steps | round-robin | 195 ms | 716 ms | 1.50 s | 61% | 1.0x |
 | | prefix | 72 ms | 135 ms | 0.94 s | 92% | 2.5x |
+| | balanced | 69 ms | 139 ms | 0.90 s | 92% | 2.2x |
 | `documents`: nothing shared | round-robin | 298 ms | 389 ms | 2.50 s | 0% | 1.0x |
 | | prefix | 296 ms | 386 ms | 2.50 s | 0% | 1.0x |
+| | balanced | 296 ms | 386 ms | 2.43 s | 0% | 1.1x |
+| `same-prompt`: agents that all share one prompt | round-robin | 161 ms | 458 ms | 1.61 s | 72% | 1.0x |
+| | prefix | 6,302 ms | 13,440 ms | 13.40 s | 77% | 8.0x |
+| | balanced | 85 ms | 168 ms | 1.23 s | 91% | 1.8x |
+| `mixed`: short chats and very long documents | round-robin | 359 ms | 1,659 ms | 3.44 s | 8% | 1.0x |
+| | prefix | 545 ms | 1,242 ms | 3.39 s | 15% | 2.6x |
+| | balanced | 88 ms | 1,202 ms | 3.09 s | 12% | 1.2x |
 
 TTFT is the time to the first token; p95 means 95% of requests were at least this
-fast. "Busiest worker" is its number of requests compared with an even share. Even
-one shared cache that never fills up could not beat 90% cache hits for `chat` and
-92% for `agents`, so `prefix` reaches the limit in both.
+fast. "Busiest worker" is its number of requests compared with an even share.
+Runs in which the laptop stalled were repeated. `prefix` with `same-prompt` is so
+overloaded that the laptop limits it as well.
+
+`balanced` is best or close to it everywhere. In `chat` it gives up a few cache hits to
+spread the load, which costs 24 ms at the p95 compared with `prefix`.
+
 The scenarios are in `src/loadgen/workload.py`; they are plausible guesses, not
 recordings of real users.
+
+## Growing to thousands of workers
+
+The plan is to split the fleet (all the workers) into **cells**: small groups of
+workers, each with its own gateway. This gateway is one cell. Three rules keep that
+possible:
+
+1. **Each worker belongs to exactly one cell.** Its gateway then sees all of its
+   requests, which is what makes `balanced` accurate.
+2. **Cells never depend on each other,** so one failure cannot spread to the rest.
+3. **Layers above get only summaries of cells,** never details of single requests.
+
+A cell has about 8 workers for now. In busy `agents` traffic they produce about 4,400
+tokens per second, and one gateway handles about 8,000.
+
+`benchmarks/scale.py` compares designs in a fast simulation:
+
+```
+uv run python benchmarks/scale.py --workers 8000 --traffic 3 --scenario agents
+```
+
+| 8,000 workers, `agents` at 3 times the usual traffic | TTFT p50 | TTFT p95 |
+|---|---|---|
+| Cells of 8 | 77 ms | 438 ms |
+| Cells of 8, behind 20 front doors with second-old reports | 75 ms | 655 ms |
+| Shared pool, each gateway knows its own requests | 94 ms | 1,125 ms |
+| Shared pool, gateways tell each other | 83 ms | 3,330 ms |
+| Shared pool, own requests and polled workers | 72 ms | 5,972 ms |
+| Shared pool, gateways only poll workers | 78 ms | 8,254 ms |
+
+These are single runs, and the pools were not tuned, so trust the order more than the
+numbers. With `same-prompt` traffic, 20 front doors raise the p95 from 146 ms to
+2,488 ms. How to choose a cell therefore still needs a design; front doors, cells and
+standby gateways are not built yet.
 
 ## What is real and what is simulated
 
@@ -153,12 +209,13 @@ rounds). The simulated workers' speed caps both numbers.
 - The gateway is a single process, and what it knows about workers is in its own
   memory. Several gateways would not share it.
 - Only `/v1/chat/completions` is relayed.
-- `prefix` assumes that a worker's cache holds about 65,000 tokens
-  (`CHUNKS_PER_WORKER`), which fits the simulated workers. If the real cache is
-  much smaller or larger, routing gets somewhat worse.
+- `balanced` has two settings that fit the simulated workers and need checking on real
+  ones: the size of a worker's cache (`CHUNKS_PER_WORKER`, about 65,000 tokens) and the
+  weight of an open request (`OPEN_REQUEST_TOKENS`).
+- `balanced` is wrong if anything else sends requests to the same workers.
 - A worker that passes health checks but fails every request, or never answers,
-  stays in rotation. This matters more once routing prefers the least busy
-  worker, because a worker that fails fast always looks idle.
+  stays in rotation. With `balanced` this is worse, because a worker that fails fast
+  always looks idle.
 - When vLLM hits an error while streaming, it can report it inside a normal (200)
   answer. The gateway does not look for that yet and would count it as a success.
 
